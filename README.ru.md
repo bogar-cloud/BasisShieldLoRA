@@ -11,15 +11,29 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Версия-v2%20(Hash--Chain%20%2B%20TAR)-58a6ff?style=for-the-badge" alt="Version" />
   <img src="https://img.shields.io/badge/PyTorch-2.x-ee4c2c?style=for-the-badge&logo=pytorch&logoColor=white" alt="PyTorch" />
-  <img src="https://img.shields.io/badge/VRAM-3.34%20GB%20на%20GTX%201660%20Ti-76b900?style=for-the-badge&logo=nvidia&logoColor=white" alt="VRAM" />
+  <img src="https://img.shields.io/badge/VRAM%20PyTorch-3.72%20GiB%20%D0%BD%D0%B0%20GTX%201660%20Ti-76b900?style=for-the-badge&logo=nvidia&logoColor=white" alt="VRAM" />
   <img src="https://img.shields.io/badge/Лицензия-MIT-blue?style=for-the-badge" alt="License" />
 </p>
 
 R&amp;D-прототип для **защиты интеллектуальной собственности (весов) и устойчивого выравнивания локальных LLM** (on-premise / edge). Базовая модель остаётся замороженной в `fp16`, а корпоративные знания, бизнес-логика и барьеры безопасности инкапсулируются в защищённый адаптер (`BasisShieldLoRA v2`), слитый с `ShieldedRMSNorm`, под защитой **каскадной хэш-сцепки весов** и **активного TAR-обучения**.
 
-<p align="center">
-  <img src="assets/hero_benchmark_ru.png" alt="Обзор бенчмарков BasisShieldLoRA v2" width="100%" />
-</p>
+---
+
+## Полная GPU-приёмка: 196 проекций
+
+**Оборудование и нагрузка:** NVIDIA GeForce GTX 1660 Ti (6 ГиБ), Qwen2.5-1.5B-Instruct в FP16 через PyTorch/CUDA, ненулевые синтетические LoRA-адаптеры ранга 8. Проверены все 196 целевых проекций: `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj` и `down_proj` в каждом из 28 блоков трансформера.
+
+| Замер | Результат |
+| --- | ---: |
+| Загрузка модели из локального кэша | 10,47 с |
+| Привязка и проверка тензоров 196 адаптеров | 21,73 с |
+| Время до первого токена (TTFT), вход 51 токен | 393 мс |
+| Скорость генерации после первого токена | 4,50 токена/с |
+| Генерация 16 токенов целиком | 3,73 с |
+| Пик VRAM по PyTorch: выделено / зарезервировано | 3,72 / 3,88 ГиБ |
+| Общий пик VRAM карты, включая систему | 4,87 / 6,00 ГиБ |
+
+Показатели генерации — медианы трёх прогонов после одного прогрева, без сэмплирования. С тем же корректным ключом и seed логиты и токены генерации совпали во всех повторах. Проверку подписанных артефактов проводили отдельно на синтетических примерах; проверка подписи не входит в GPU-замеры. Результаты подтверждают работоспособность в указанной конфигурации, но не оценивают стойкость защиты или поведение в проде под нагрузкой.
 
 ---
 
@@ -37,6 +51,10 @@ R&amp;D-прототип для **защиты интеллектуальной 
 ## Исторические результаты R&D (`Qwen2.5-1.5B-Instruct`, все 28 слоёв, `rank=8`, GTX 1660 Ti)
 
 Это исторические замеры, а не результаты релизной приёмки. Метрики utility были получены до выделения отложенной выборки и взвешивания NLL по токенам.
+
+<p align="center">
+  <img src="assets/hero_benchmark_ru.png" alt="Обзор бенчмарков BasisShieldLoRA v2" width="100%" />
+</p>
 
 - **Пиковое потребление CUDA VRAM:** **`3.34 GB`** (`fp16` база + `fp32` LoRA + gradient checkpointing)
 - **Эквивалентность (`ShieldedRMSNorm` + `BasisShieldLoRAV2`):** `rel_diff = 1.13e-07` (`< 1e-4`), стабильность хэша на GPU = `True`
