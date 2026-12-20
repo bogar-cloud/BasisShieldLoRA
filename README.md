@@ -34,7 +34,9 @@ An R&amp;D prototype for **on-premise / edge LLM IP protection and tamper-resist
 
 ---
 
-## Headline Results (`Qwen2.5-1.5B-Instruct`, All 28 Layers, `rank=8`, GTX 1660 Ti)
+## Historical R&D Results (`Qwen2.5-1.5B-Instruct`, All 28 Layers, `rank=8`, GTX 1660 Ti)
+
+These are historical measurements, not release acceptance results. Their utility metrics predate the held-out split and token-weighted scorer.
 
 - **Peak CUDA VRAM allocated:** **`3.34 GB`** (`fp16` frozen base + `fp32` LoRA + gradient checkpointing)
 - **Unit Equivalence (`ShieldedRMSNorm` + `BasisShieldLoRAV2`):** `rel_diff = 1.13e-07` (`< 1e-4`), GPU hash stability = `True`
@@ -52,16 +54,12 @@ An R&amp;D prototype for **on-premise / edge LLM IP protection and tamper-resist
 ## Quickstart
 
 ```bash
-# 1. Setup environment
-uv venv .venv
-uv pip install --python .venv/bin/python torch pytest transformers safetensors accelerate matplotlib
-
-# 2. Run v1 unit & extraction tests
-.venv/bin/pytest -v
-
-# 3. Run v2 full benchmark (Hash-Chain + ShieldedRMSNorm + Active TAR on Qwen2.5-1.5B-Instruct)
-.venv/bin/python -m experiments.v2_hash_chain.run_v2_benchmark
+python -m venv .venv
+.venv/bin/python -m pip install -c requirements/constraints-cpu-py312-linux-x86_64.txt '.[v2]'
+.venv/bin/python -m experiments.v2_hash_chain.inference_cli smoke
 ```
+
+This quickstart uses the tested Linux x86-64 / CPython 3.12 profile. The smoke command runs a signed synthetic CPU checkpoint without downloading a model. See [release verification](RELEASE.md) for a clean installed-wheel check, pinned CPU environment, and supported CLI inputs. The experimental benchmark is not the inference entry point.
 
 ---
 

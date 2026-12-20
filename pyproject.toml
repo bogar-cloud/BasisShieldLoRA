@@ -7,6 +7,22 @@ dependencies = [
     "torch>=2.0.0",
 ]
 
+[project.optional-dependencies]
+v2 = [
+    "numpy>=1.26",
+    "cryptography>=44",
+]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src", "src.*", "experiments.v2_hash_chain", "experiments.v2_hash_chain.*"]
+exclude = ["*.__pycache__", "*.__pycache__.*"]
+namespaces = true

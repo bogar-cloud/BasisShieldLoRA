@@ -34,7 +34,9 @@ R&amp;D-прототип для **защиты интеллектуальной 
 
 ---
 
-## Ключевые результаты (`Qwen2.5-1.5B-Instruct`, все 28 слоёв, `rank=8`, GTX 1660 Ti)
+## Исторические результаты R&D (`Qwen2.5-1.5B-Instruct`, все 28 слоёв, `rank=8`, GTX 1660 Ti)
+
+Это исторические замеры, а не результаты релизной приёмки. Метрики utility были получены до выделения отложенной выборки и взвешивания NLL по токенам.
 
 - **Пиковое потребление CUDA VRAM:** **`3.34 GB`** (`fp16` база + `fp32` LoRA + gradient checkpointing)
 - **Эквивалентность (`ShieldedRMSNorm` + `BasisShieldLoRAV2`):** `rel_diff = 1.13e-07` (`< 1e-4`), стабильность хэша на GPU = `True`
@@ -52,16 +54,12 @@ R&amp;D-прототип для **защиты интеллектуальной 
 ## Быстрый старт
 
 ```bash
-# 1. Создание окружения и установка зависимостей
-uv venv .venv
-uv pip install --python .venv/bin/python torch pytest transformers safetensors accelerate matplotlib
-
-# 2. Запуск юнит-тестов и проверок v1
-.venv/bin/pytest -v
-
-# 3. Запуск полного бенчмарка v2 (Hash-Chain + ShieldedRMSNorm + Active TAR на Qwen2.5-1.5B-Instruct)
-.venv/bin/python -m experiments.v2_hash_chain.run_v2_benchmark
+python -m venv .venv
+.venv/bin/python -m pip install -c requirements/constraints-cpu-py312-linux-x86_64.txt '.[v2]'
+.venv/bin/python -m experiments.v2_hash_chain.inference_cli smoke
 ```
+
+Команды используют проверенный профиль Linux x86-64 / CPython 3.12. Smoke-тест проверяет подписанный синтетический checkpoint на CPU без скачивания модели. [Релизная проверка](RELEASE.md) описывает чистую установку wheel, зафиксированную CPU-среду и поддерживаемые входы CLI. Экспериментальный бенчмарк не является точкой входа для инференса.
 
 ---
 
