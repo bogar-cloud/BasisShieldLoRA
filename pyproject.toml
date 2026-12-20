@@ -9,6 +9,7 @@ dependencies = [
 
 [project.optional-dependencies]
 native = ["numpy>=1.26"]
+dashboard = ["numpy>=1.26", "tokenizers>=0.21,<1"]
 pack = ["numpy>=1.26", "safetensors>=0.6.2", "ml-dtypes>=0.5.3"]
 v2 = [
     "numpy>=1.26",
@@ -32,6 +33,10 @@ include = [
     "experiments.v2_hash_chain.*",
     "shieldtorch",
     "shieldtorch.*",
+    "dashboard",
 ]
 exclude = ["*.__pycache__", "*.__pycache__.*"]
 namespaces = true
+
+[tool.setuptools.package-data]
+dashboard = ["static/*.html", "static/*.css", "static/*.js", "static/*.woff2", "static/*.txt"]

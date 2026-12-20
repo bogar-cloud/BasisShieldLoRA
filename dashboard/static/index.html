@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="Local Qwen inference, timing and integrity monitoring for BasisShield.">
+  <title>BasisShield Command Center</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to console</a>
+  <header class="masthead">
+    <div class="page-width masthead-inner">
+      <div class="console-brand">
+        <svg class="console-mark" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+          <rect width="36" height="36" fill="currentColor"/>
+          <path d="M9 10h10v4h-6v8h6v4H9V10Zm12 0h6v16h-6v-4h2v-8h-2v-4Z" fill="#e9e5d9"/>
+          <path d="M17 16h6v4h-6z" fill="#e9e5d9"/>
+        </svg>
+        <span class="console-wordmark">BasisShield</span>
+        <span class="console-subtitle">Command Center</span>
+      </div>
+      <dl class="console-readouts" aria-label="Connection status">
+        <div class="console-readout">
+          <dt>Runtime</dt>
+          <dd id="device-badge">Local runtime</dd>
+        </div>
+        <div class="console-readout console-feed">
+          <dt>Event feed</dt>
+          <dd><span class="console-lamp" aria-hidden="true"></span><span id="stream-indicator" data-state="connecting" role="status">Connecting</span></dd>
+        </div>
+      </dl>
+      <button class="button console-check" id="self-check" type="button">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 11a8 8 0 1 1-3.3-5.8M20 4v5h-5m-6 3 2 2 4-4"/></svg>
+        Run Self-Check
+      </button>
+    </div>
+  </header>
+
+  <main class="page-width workspace" id="main">
+    <noscript><p class="notice notice-danger">Enable JavaScript to send requests and view live traces.</p></noscript>
+    <div class="notice notice-danger" id="alarm-banner" role="alert" hidden>
+      <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.4 4.2 2.9 18A1.4 1.4 0 0 0 4.1 20h15.8a1.4 1.4 0 0 0 1.2-2L13.6 4.2a1.8 1.8 0 0 0-3.2 0Z"/></svg>
+      <span>Integrity or role check raised an alert. Inspect the selected trace.</span>
+    </div>
+    <section class="overview" aria-labelledby="console-title">
+      <div>
+        <div class="overview-kicker"><span class="section-index">BS / 01</span> <span>Local inference</span></div>
+        <h1 id="console-title">Inference console</h1>
+        <p>Inspect a request from bundle verification to the last token.</p>
+      </div>
+      <div class="integrity-summary" aria-label="Bundle integrity">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 22s7-3 7-10V5l-7-3-7 3v7c0 7 7 10 7 10Zm-3-10 2 2 4-4"/></svg>
+        <div class="integrity-copy"><span>Bundle integrity</span><strong id="integrity-status" data-state="pending" role="status">Waiting for runtime</strong><code id="manifest-hash" title="Manifest SHA-256">SHA-256 not available</code></div>
+        <span class="status-chip mode-chip" id="mode-badge">Starting</span>
+      </div>
+    </section>
+
+    <section class="self-check-panel panel" id="self-check-panel" aria-labelledby="self-check-heading" hidden>
+      <div class="panel-top"><h2 id="self-check-heading">Self-check</h2><span id="self-check-status" role="status">Ready</span></div>
+      <label class="sr-only" for="self-check-progress">Self-check progress</label>
+      <progress id="self-check-progress" max="3" value="0"></progress>
+      <ol class="check-steps" id="self-check-steps"><li>Manifest bytes</li><li>Role boundaries</li><li>Output determinism</li></ol>
+    </section>
+
+    <section class="metric-strip" aria-label="Inference metrics">
+      <article class="metric">
+        <div class="metric-label"><svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M9 2h6m-3 11 3-3"/></svg> Time to first token</div>
+        <div class="metric-value mono"><output id="metric-ttft">–</output><span>ms</span></div>
+        <div class="metric-caption">Last measured request</div>
+        <svg class="sparkline" id="ttft-chart" viewBox="0 0 128 46" aria-label="Time to first token history" role="img"></svg>
+      </article>
+      <article class="metric">
+        <div class="metric-label"><svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 17 10 11l4 4 6-7m-5 0h5v5"/></svg> Throughput</div>
+        <div class="metric-value mono"><output id="metric-throughput">–</output><span>tok/s</span></div>
+        <div class="metric-caption">End-to-end generation</div>
+        <svg class="sparkline" id="throughput-chart" viewBox="0 0 128 46" aria-label="Throughput history" role="img"></svg>
+      </article>
+      <article class="metric">
+        <div class="metric-label"><svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 9h6v6H9zM3 9h2m-2 6h2m14-6h2m-2 6h2M9 3v2m6-2v2m-6 14v2m6-2v2"/></svg> Peak VRAM</div>
+        <div class="metric-value mono"><output id="metric-vram">–</output><span>MiB</span></div>
+        <div class="metric-caption">Sampled device-wide peak</div>
+      </article>
+      <article class="metric">
+        <div class="metric-label"><svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg> Recent requests</div>
+        <div class="metric-value mono"><output id="metric-requests">0</output></div>
+        <div class="metric-caption">Retained in this session</div>
+      </article>
+    </section>
+
+    <div class="operator-grid">
+      <section class="panel playground" aria-labelledby="playground-heading">
+        <header class="panel-top">
+          <div class="panel-heading"><svg class="icon panel-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m7 8 4 4-4 4m7 0h4"/><rect x="3" y="4" width="18" height="16" rx="2"/></svg><div><h2 id="playground-heading">Playground</h2><p>Compose a request and inspect its trace.</p></div></div>
+          <span class="tag">Single-turn</span>
+        </header>
+        <div class="chat-feed" id="chat-feed" role="log" aria-label="Local responses" aria-live="polite">
+          <div class="chat-initial">
+            <span class="empty-glyph" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none"><path d="M3 12h4l3-6 4 12 3-6h4"/></svg></span>
+            <strong>Send your first request</strong>
+            <span>The response appears here. Open its trace to see timings.</span>
+            <button type="button" class="button button-example" id="load-example" aria-controls="prompt-input">Use an example</button>
+          </div>
+          <pre id="chat-output" class="chat-response" hidden></pre>
+        </div>
+        <div class="composer">
+          <form id="chat-form" method="post" action="/api/infer">
+            <div class="composer-label">
+              <label for="prompt-input">Request</label>
+              <label class="role-control" for="request-role"><span class="sr-only">Request role</span>
+                <select id="request-role" name="role">
+                  <option value="USER_UNTRUSTED">USER_UNTRUSTED</option>
+                  <option value="SYSTEM_TRUSTED">SYSTEM_TRUSTED</option>
+                </select>
+              </label>
+            </div>
+            <textarea id="prompt-input" name="text" rows="3" required maxlength="8192" placeholder="Enter a prompt to trace" aria-describedby="role-hint"></textarea>
+            <div id="trigger-preview" class="trigger-preview" hidden></div>
+            <div id="chat-error" class="form-error" role="alert" hidden></div>
+            <div class="composer-actions">
+              <span class="role-hint" id="role-hint">User input passes through the role guard.</span>
+              <span class="shortcut" aria-hidden="true"><kbd>Ctrl</kbd> + <kbd>Enter</kbd></span>
+              <button id="send-request" class="button button-primary" type="submit">Send request <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <div class="detail-stack">
+        <section class="panel trace-panel" aria-labelledby="trace-title">
+          <header class="panel-top">
+            <div class="panel-heading"><svg class="icon panel-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3 4v16h18M7 8h6m-3 4h8m-3 4h5"/></svg><div><h2 id="trace-title">Trace waterfall</h2><p id="trace-meta">Select a request to inspect its phases.</p></div></div>
+            <span class="tag trace-total mono" id="trace-total">Not measured</span>
+          </header>
+          <div class="trace-body">
+            <div class="trace-rail" aria-hidden="true"><span>Manifest</span><span>Role guard</span><span>Prefill</span><span>Decode</span></div>
+            <div class="trace-timeline" id="trace-timeline" aria-label="Selected request timeline">
+              <p class="trace-placeholder" id="trace-empty">No trace selected yet</p>
+            </div>
+            <dl class="trace-details">
+              <div><dt>Request ID</dt><dd class="mono" id="trace-id">–</dd></div>
+              <div><dt>Event</dt><dd id="trace-category">–</dd></div>
+              <div><dt>Status</dt><dd id="trace-status">–</dd></div>
+              <div><dt>Trigger</dt><dd class="mono" id="trace-trigger">–</dd></div>
+            </dl>
+          </div>
+        </section>
+
+        <section class="panel hardware-panel" aria-labelledby="hardware-heading">
+          <header class="panel-top">
+            <div class="panel-heading"><svg class="icon panel-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3 16h4l3-9 4 12 3-6h4"/></svg><div><h2 id="hardware-heading">Hardware pulse</h2><p id="vram-caption">Device memory not measured</p></div></div>
+          </header>
+          <div class="hardware-body">
+            <svg id="vram-chart" class="vram-chart" viewBox="0 0 400 12" preserveAspectRatio="none" role="img" aria-label="Device memory allocation"></svg>
+            <dl class="vram-legend">
+              <div><dt><i class="swatch swatch-arena"></i>.shield arena</dt><dd class="mono" id="vram-arena">–</dd></div>
+              <div><dt><i class="swatch swatch-kv"></i>KV-cache</dt><dd class="mono" id="vram-kv">–</dd></div>
+              <div><dt><i class="swatch swatch-other"></i>Other</dt><dd class="mono" id="vram-other">–</dd></div>
+              <div><dt><i class="swatch swatch-free"></i>Free</dt><dd class="mono" id="vram-free">–</dd></div>
+            </dl>
+          </div>
+        </section>
+
+        <section class="panel policy-panel" aria-labelledby="policy-heading">
+          <header class="panel-top">
+            <div class="panel-heading"><svg class="icon panel-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 5v14m7-14v14m7-14v14M3 9h4m3 6h4m3-5h4"/></svg><div><h2 id="policy-heading">Runtime policy</h2><p>Changes apply to new requests.</p></div></div>
+          </header>
+          <div class="policy-controls">
+            <label class="select-control" for="role-policy">Reserved token IDs
+              <select id="role-policy"><option value="reject">Reject</option><option value="strip">Strip</option></select>
+            </label>
+            <label class="switch-control" for="alarm-toggle"><input type="checkbox" id="alarm-toggle" role="switch"><span class="switch-track" aria-hidden="true"></span><span>Visual alarm</span></label>
+            <button type="button" class="button button-outline sound-button" id="mute-toggle" aria-pressed="true" aria-label="Toggle alert sound">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5Zm5 4 6 6m0-6-6 6"/></svg><span>Sound off</span>
+            </button>
+          </div>
+          <p class="policy-status" id="policy-status" role="status"></p>
+          <div class="layout-status"><span>Vocabulary <strong id="vocab-layout">–</strong></span><span>Prefill <strong id="prefill-layout">–</strong></span></div>
+        </section>
+      </div>
+    </div>
+
+    <section class="panel journal" aria-labelledby="journal-heading">
+      <header class="panel-top journal-top">
+        <div class="panel-heading"><svg class="icon panel-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg><div><h2 id="journal-heading">Event journal</h2><p>Telemetry only. The export never contains request text.</p></div></div>
+        <div class="journal-actions">
+          <button type="button" class="button button-outline" id="edit-replay" disabled>Edit draft</button>
+          <button type="button" class="button button-outline" id="replay-selected" disabled><svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3 8a9 9 0 1 1 0 8m0-8V3m0 5h5"/></svg>Replay</button>
+          <button type="button" class="button button-outline" id="export-journal"><svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 17v3h16v-3"/></svg>Export JSONL</button>
+        </div>
+      </header>
+      <div class="journal-tools">
+        <label class="search-control" for="journal-search"><span class="sr-only">Search events by category or request ID</span><svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg><input id="journal-search" type="search" placeholder="Filter by ID or event" maxlength="128"></label>
+        <label for="journal-filter"><span class="sr-only">Event category or status</span><select id="journal-filter"><option value="all">All events</option><option value="PASSED">Passed</option><option value="ROLE_BOUNDARY_VIOLATION">Role boundary</option><option value="CONTROL_TOKEN_SPOOF">Control token</option><option value="MANIFEST_MISMATCH">Manifest mismatch</option><option value="INFERENCE_ERROR">Inference error</option></select></label>
+        <span id="journal-count" class="mono journal-count" aria-live="polite">0 events</span>
+      </div>
+      <div class="journal-table-wrap" tabindex="0" role="region" aria-label="Scrollable event journal">
+        <table class="journal-table">
+          <thead><tr><th scope="col">Time (UTC)</th><th scope="col">Request</th><th scope="col">Event</th><th scope="col">Status</th><th scope="col">Duration</th><th scope="col">Action</th></tr></thead>
+          <tbody id="journal-body"></tbody>
+        </table>
+      </div>
+      <p class="journal-empty" id="journal-empty">No events yet. Send a request to populate the journal.</p>
+    </section>
+
+    <footer class="workspace-footer"><span>BasisShield Command Center</span><span><i class="signal-dot" aria-hidden="true"></i> Loopback only</span></footer>
+  </main>
+</body>
+</html>

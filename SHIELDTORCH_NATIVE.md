@@ -721,3 +721,9 @@ The two packed graph configs matched apart from the keyed bundle's
 pre-pack manifest. The baseline's tracked files matched its commit;
 the benchmark's dirty marker reflected only the untracked built
 extension.
+
+## Local Command Center
+
+Run `python -m dashboard.server` for a dependency-free local demo, or
+see the [Command Center guide](dashboard/README.md) to start the same
+console with a verified native Qwen2 FP16 bundle on CPU or CUDA.

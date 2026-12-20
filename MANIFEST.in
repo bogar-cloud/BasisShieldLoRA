@@ -1,3 +1,5 @@
 recursive-include native *.cpp *.cu *.h *.hpp
 include SHIELDTORCH_NATIVE.md
 recursive-include scripts *.py
+include dashboard/README.md dashboard/DESIGN.md
+recursive-include dashboard/static *.html *.css *.js *.woff2 *.txt
