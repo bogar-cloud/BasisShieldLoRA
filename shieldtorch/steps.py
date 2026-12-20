@@ -3,6 +3,10 @@
 The caller advances the context after emitting a token (or a batch of
 tokens). This module neither schedules generation nor inspects tensors, so
 advancing a step does not synchronize with a GPU.
+
+The original :class:`TokenStepContext` has unbounded Python integer state.
+`NativeTokenStepContext` is an explicit opt-in when the extension is built;
+it uses an immutable C++ `uint64_t` and raises `OverflowError` on overflow.
 """
 
 from __future__ import annotations
@@ -43,3 +47,12 @@ class TokenStepContext:
     def reset(self) -> TokenStepContext:
         """Return a context for a new session without changing this one."""
         return self if self.step == 0 else TokenStepContext()
+
+
+def __getattr__(name: str):
+    """Expose the explicit, bounded C++ counter without requiring a native build."""
+    if name == "NativeTokenStepContext":
+        from ._core import TokenStepContext as native_context
+
+        return native_context
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

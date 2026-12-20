@@ -26,8 +26,9 @@ from shieldtorch.manifest import (
 )
 
 _PACKAGE_INIT = "shieldtorch/__init__.py"
-_WEIGHT_SUFFIXES = frozenset({".safetensors", ".bin", ".pt", ".pth"})
-_INDEX_SUFFIXES = tuple(suffix + ".index.json" for suffix in sorted(_WEIGHT_SUFFIXES))
+_HF_WEIGHT_SUFFIXES = frozenset({".safetensors", ".bin", ".pt", ".pth"})
+_WEIGHT_SUFFIXES = _HF_WEIGHT_SUFFIXES | {".shield"}
+_INDEX_SUFFIXES = tuple(suffix + ".index.json" for suffix in sorted(_HF_WEIGHT_SUFFIXES))
 _MAX_INDEX_BYTES = 16 * 1024 * 1024
 _MAX_DISCOVERED_ENTRIES = 250_000
 _MAX_DIRECTORY_DEPTH = 64

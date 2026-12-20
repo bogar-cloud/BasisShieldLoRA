@@ -21,6 +21,7 @@ from shieldtorch.manifest import BundleManifest
 from .hooks import wrap_entry_points
 from .imports import PortingError, rewrite_torch_imports
 from .inventory import discover_required_paths
+from .native_ast import rewrite_native_imports
 
 _MAX_SOURCE_BYTES = 8 * 1024 * 1024
 
@@ -89,13 +90,15 @@ def convert_source(
     *,
     init_name: str = "build_model",
     prompt_name: str = "handle_prompt",
+    native: bool = False,
 ) -> BundleManifest:
     """Convert source and record new output among a staged bundle's members.
 
     Output directories must already exist inside the selected root, without
     symlink components. Paths are interpreted relative to the caller's current
     working directory. Callers control and keep the staging directory stable
-    while conversion is running.
+    while conversion is running. ``native=True`` selects the explicit
+    CPU FP32 NumPy profile instead of the legacy PyTorch façade.
     """
     src = _absolute_path(source)
     root = _absolute_path(bundle_root)
@@ -105,7 +108,7 @@ def convert_source(
     manifest_dest = _output_path(manifest_path, root, ".json")
 
     tree = ast.parse(_read_source(src), filename=str(src), type_comments=True)
-    tree = rewrite_torch_imports(tree)
+    tree = rewrite_native_imports(tree, init_name=init_name) if native else rewrite_torch_imports(tree)
     tree = wrap_entry_points(tree, init_name=init_name, prompt_name=prompt_name)
     ast.fix_missing_locations(tree)
     converted = ast.unparse(tree) + "\n"
@@ -135,11 +138,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--manifest", required=True, type=Path, help="new .json path under --bundle-root")
     parser.add_argument("--init-name", default="build_model", help="explicit synchronous model initializer")
     parser.add_argument("--prompt-name", default="handle_prompt", help="explicit synchronous prompt handler")
+    parser.add_argument("--native", action="store_true", help="use the explicit CPU FP32 native model profile; no PyTorch fallback")
     args = parser.parse_args(argv)
     try:
         convert_source(
             args.source, args.output, args.bundle_root, args.manifest,
-            init_name=args.init_name, prompt_name=args.prompt_name,
+            init_name=args.init_name, prompt_name=args.prompt_name, native=args.native,
         )
     except (OSError, ValueError, SyntaxError) as exc:
         print(f"shieldtorch porting failed: {exc}", file=sys.stderr)

@@ -12,6 +12,13 @@ import unicodedata
 from dataclasses import dataclass
 from enum import Enum
 
+try:
+    from .._core import role_text_issue as _native_role_issue
+except ModuleNotFoundError as exc:
+    if exc.name != "shieldtorch._core":
+        raise
+    _native_role_issue = None
+
 __all__ = [
     "ContextRole",
     "ContextTurn",
@@ -51,7 +58,7 @@ _ROLE_TAG = re.compile(
 _KEEP_FORMAT = frozenset(("\u200c", "\u200d"))
 
 
-def _validate_text(text: str, role: ContextRole) -> None:
+def _validate_text_python(text: str, role: ContextRole) -> None:
     if type(text) is not str:
         raise RoleBoundaryError(f"{role.value} text must be a str")
 
@@ -69,6 +76,14 @@ def _validate_text(text: str, role: ContextRole) -> None:
     markers = markers.replace("\u2028", "\n").replace("\u2029", "\n")
     if _ROLE_TAG.search(markers):
         raise RoleBoundaryError(f"{role.value} text contains a reserved role delimiter")
+
+
+def _validate_text(text: str, role: ContextRole) -> None:
+    if _native_role_issue is None:
+        _validate_text_python(text, role)
+        return
+    if (issue := _native_role_issue(text)) is not None:
+        raise RoleBoundaryError(f"{role.value} {issue}")
 
 
 @dataclass(frozen=True, slots=True)

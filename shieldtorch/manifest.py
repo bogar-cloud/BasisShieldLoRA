@@ -9,6 +9,7 @@ read-only bundle if files are consumed after validation.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -296,10 +297,23 @@ class BundleManifest:
         Supply independently configured paths to require an exact inventory,
         not merely the entries named by the manifest. Unlisted directory files
         are never read. Keep the validated bundle stable when loading it later.
+        The native extension, when installed, verifies the same metadata.
         """
         if required_paths is not None and self.paths != _required_names(required_paths):
             raise BundleManifestError("manifest paths do not match the configured required files")
         base = Path(root)
+        try:
+            core = importlib.import_module("shieldtorch._core")
+        except ModuleNotFoundError as exc:
+            if exc.name != "shieldtorch._core":
+                raise
+        else:
+            entries = tuple((entry.path, entry.exact_byte_size, entry.sha256) for entry in self.files)
+            try:
+                core.verify_bundle(os.fspath(base), entries)
+            except core.BundleVerificationError as exc:
+                raise BundleIntegrityError(str(exc)) from exc
+            return
         with _open_root(base) as root_fd:
             for entry in self.files:
                 _, digest = _measure(base, root_fd, entry.path, entry.exact_byte_size)
