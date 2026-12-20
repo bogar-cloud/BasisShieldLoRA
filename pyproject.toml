@@ -8,6 +8,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+native = ["numpy>=1.26"]
+pack = ["numpy>=1.26", "safetensors>=0.6.2", "ml-dtypes>=0.5.3"]
 v2 = [
     "numpy>=1.26",
     "cryptography>=44",
@@ -18,11 +20,18 @@ pythonpath = ["."]
 testpaths = ["tests"]
 
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=61", "pybind11>=2.13.6,<4"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["src", "src.*", "experiments.v2_hash_chain", "experiments.v2_hash_chain.*"]
+include = [
+    "src",
+    "src.*",
+    "experiments.v2_hash_chain",
+    "experiments.v2_hash_chain.*",
+    "shieldtorch",
+    "shieldtorch.*",
+]
 exclude = ["*.__pycache__", "*.__pycache__.*"]
 namespaces = true
