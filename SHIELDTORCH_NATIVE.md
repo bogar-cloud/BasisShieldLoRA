@@ -369,6 +369,17 @@ manifest that covers the rewritten module and do not stage the previous
 `bundle_manifest.json` as a model input. The converter does not pack
 weights or execute arbitrary Hugging Face model code.
 
-The native CUDA Linear/RMSNorm smoke was checked on a GTX 1660 Ti with
-CUDA 13.4.92. The previous PyTorch benchmark is not a measurement of this
-native Qwen2 path.
+### Verified full-size GTX 1660 Ti smoke
+
+The native `sm_75` build ran cached Qwen2.5-1.5B-Instruct revision
+`989aa7980e4cf806f80c7fef2b1adb7bc71aa306` (code commit
+`85c4613f20574493f144890dff3be5a0005f7b3b`) on a GTX 1660 Ti with CUDA Toolkit 13.4.92
+and driver 615.71.09. The locally packed FP16 arena was 3,087,428,608 bytes.
+The bundle reached `ready` in 39.92 s (including verification and weight upload).
+With 38 input tokens, greedy generation produced `323` for `17 × 19` in
+1.15 s (three number tokens and EOS). The sampled whole-device peak was
+4,353 MiB (4.25 GiB), including the desktop. Both packing and inference
+ran with imports of PyTorch and Transformers blocked. This is a one-prompt
+functional smoke test, not a throughput or production-load benchmark.
+
+The previous PyTorch benchmark measures a different path.
