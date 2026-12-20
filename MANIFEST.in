@@ -1,1 +1,3 @@
 recursive-include native *.cpp *.cu *.h *.hpp
+include SHIELDTORCH_NATIVE.md
+recursive-include scripts *.py

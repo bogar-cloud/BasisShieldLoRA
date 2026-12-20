@@ -3,8 +3,9 @@
 This is an explicit NumPy interface, not a PyTorch replacement API. Raw
 arrays supplied directly to a layer are copied; verified arena views are
 shared with the native arena. CPU operators widen FP16 weights when bound;
-CUDA operators hold their parameters on the selected device and exchange
-host NumPy activations at each call. There is no implicit backend fallback.
+Standalone CUDA operators hold their parameters on the selected device
+and use NumPy activations at their public boundary. The optional Qwen2 graph
+uses its own resident execution path. There is no implicit backend fallback.
 No operation loads or falls back to Torch.
 Role validation, bundle provenance and model arithmetic remain separate.
 """
@@ -207,7 +208,8 @@ class NativeRuntime:
     an authority. The runtime keeps native basis objects, not the input key.
     The default is CPU FP32 compute. Request ``cuda``/``cuda:N`` explicitly
     to use persistent CUDA parameters for linear and RMSNorm operators.
-    Other processing, including input basis application, is still on the host.
+    Standalone operators still use host NumPy activations. The dedicated
+    Qwen2 graph keeps intermediate activations on the device instead.
     """
 
     __slots__ = ("_manifest", "_arena", "_bases", "_cuda_index")
@@ -300,6 +302,20 @@ class NativeRuntime:
         if entry.basis != "none":
             raise ValueError("cayley-v1 slots must be used as native linear weights")
         return self._arena.tensor(slot)
+
+    def _bind_cuda_qwen2(self, config: dict, slots: set[int]) -> Any:
+        """Bind validated graph slots and their existing bases as one CUDA owner."""
+        index = self._cuda_index
+        if index is None:
+            raise RuntimeError("native Qwen2 CUDA graph requires an explicit CUDA device")
+        constructor = getattr(_core(), "CudaQwen2", None)
+        if not callable(constructor):
+            raise RuntimeError("native Qwen2 CUDA graph was not built; build with SHIELDTORCH_CUDA=1")
+        # The Qwen2 binder has already checked these roles/dimensions. Pass the
+        # exact arena views, not widened copies, so native upload retains dtype.
+        weights = {slot: self._arena.tensor(slot) for slot in sorted(slots)}
+        bases = {slot: self._bases[slot] for slot in weights if slot in self._bases}
+        return constructor(config, weights, index, bases)
 
     def linear(self, weight_slot: int, bias_slot: int | None = None) -> Linear:
         self._manifest.tensor_entry(weight_slot)

@@ -1,15 +1,17 @@
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 
-#include <openssl/crypto.h>
-#include <openssl/evp.h>
+#include "sha256_platform.hpp"
 
+#ifdef _WIN32
+#include "windows_file.hpp"
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <cerrno>
 #include <cstddef>
@@ -33,7 +35,12 @@ constexpr std::uint64_t max_file_bytes = UINT64_C(16) << 30;
 constexpr std::size_t max_tensors = 16'384;
 constexpr std::size_t max_rank = 32;
 constexpr std::size_t chunk_bytes = 1U << 20;
-using Digest = std::array<unsigned char, 32>;
+using Digest = detail::Sha256Digest;
+#ifdef _WIN32
+using NativePath = std::wstring;
+#else
+using NativePath = std::string;
+#endif
 
 enum class Dtype { float16, float32 };
 
@@ -57,6 +64,15 @@ struct Entry {
 // storage while streaming the original file order into the single SHA-256.
 using TensorStorage = std::variant<std::vector<std::uint16_t>, std::vector<float>>;
 
+#ifdef _WIN32
+using IoError = windows::IoError;
+
+[[noreturn]] void io_to_python(const NativePath& path, IoError error) {
+    const auto filename = py::cast(path);
+    PyErr_SetExcFromWindowsErrWithFilenameObject(PyExc_OSError, static_cast<int>(error.code), filename.ptr());
+    throw py::error_already_set();
+}
+#else
 struct IoError {
     int code;
 };
@@ -84,6 +100,7 @@ public:
 private:
     int value_;
 };
+#endif
 
 void require_little_endian() {
     if constexpr (std::endian::native != std::endian::little) {
@@ -91,15 +108,23 @@ void require_little_endian() {
     }
 }
 
-std::string fs_path(const py::handle path) {
+NativePath fs_path(const py::handle path) {
     auto value = py::reinterpret_steal<py::object>(PyOS_FSPath(path.ptr()));
     if (!value) throw py::error_already_set();
+#ifdef _WIN32
+    if (PyBytes_Check(value.ptr())) {
+        value = py::reinterpret_steal<py::object>(
+            PyUnicode_DecodeFSDefaultAndSize(PyBytes_AS_STRING(value.ptr()), PyBytes_GET_SIZE(value.ptr())));
+        if (!value) throw py::error_already_set();
+    }
+#else
     if (PyUnicode_Check(value.ptr())) {
         value = py::reinterpret_steal<py::object>(PyUnicode_EncodeFSDefault(value.ptr()));
         if (!value) throw py::error_already_set();
     }
-    const auto result = value.cast<std::string>();
-    if (result.empty() || result.find('\0') != std::string::npos) {
+#endif
+    const auto result = value.cast<NativePath>();
+    if (result.empty() || result.find(NativePath::value_type{0}) != NativePath::npos) {
         throw py::value_error("arena path must be nonempty and contain no NUL");
     }
     return result;
@@ -210,21 +235,24 @@ std::vector<Entry> parse_entries(const py::handle input, const std::uint64_t siz
 }
 
 std::vector<TensorStorage> read_arena(
-    const std::string& path, std::uint64_t size, const Digest& expected, const std::vector<Entry>& entries
+    const NativePath& path, std::uint64_t size, const Digest& expected, const std::vector<Entry>& entries
 ) {
+#ifdef _WIN32
+    const auto file = windows::File::open_path(path);
+    if (!file.is_plain(false)) throw std::invalid_argument("arena must be a regular file");
+    if (file.stat().size != size) {
+#else
     const Fd file(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
     struct stat status {};
     if (::fstat(file.get(), &status) < 0) io_error();
     if (!S_ISREG(status.st_mode)) throw std::invalid_argument("arena must be a regular file");
     if (status.st_size < 0 || static_cast<std::uint64_t>(status.st_size) != size) {
+#endif
         throw std::invalid_argument("arena exact_byte_size does not match the file");
     }
     std::vector<TensorStorage> data;
     data.reserve(entries.size());
-    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> md(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-    if (!md || EVP_DigestInit_ex(md.get(), EVP_sha256(), nullptr) != 1) {
-        throw std::runtime_error("OpenSSL SHA-256 initialization failed");
-    }
+    detail::Sha256 md;
     for (const auto& entry : entries) {
         const auto bytes = static_cast<std::size_t>(entry.bytes);
         const auto count_elements = static_cast<std::size_t>(entry.bytes / item_size(entry.dtype));
@@ -234,30 +262,33 @@ std::vector<TensorStorage> read_arena(
         auto* raw = std::visit([](auto& values) { return reinterpret_cast<unsigned char*>(values.data()); }, storage);
         for (std::size_t position = 0; position < bytes;) {
             const auto take = std::min(chunk_bytes, bytes - position);
+#ifdef _WIN32
+            const auto read = file.read(raw + position, take);
+#else
             const auto count = ::read(file.get(), raw + position, take);
             if (count < 0) {
                 if (errno == EINTR) continue;
                 io_error();
             }
-            if (count == 0) throw std::invalid_argument("arena ended before its exact_byte_size");
             const auto read = static_cast<std::size_t>(count);
-            if (EVP_DigestUpdate(md.get(), raw + position, read) != 1) {
-                throw std::runtime_error("OpenSSL SHA-256 update failed");
-            }
+#endif
+            if (read == 0) throw std::invalid_argument("arena ended before its exact_byte_size");
+            md.update(raw + position, read);
             position += read;
         }
     }
     unsigned char extra = 0;
+#ifdef _WIN32
+    const auto trailing = file.read(&extra, 1);
+#else
     ssize_t trailing;
     do { trailing = ::read(file.get(), &extra, 1); } while (trailing < 0 && errno == EINTR);
     if (trailing < 0) io_error();
+#endif
     if (trailing != 0) throw std::invalid_argument("arena exceeds its exact_byte_size");
     Digest actual{};
-    unsigned int length = 0;
-    if (EVP_DigestFinal_ex(md.get(), actual.data(), &length) != 1 || length != actual.size()) {
-        throw std::runtime_error("OpenSSL SHA-256 finalization failed");
-    }
-    if (CRYPTO_memcmp(expected.data(), actual.data(), actual.size()) != 0) {
+    md.finish(actual);
+    if (!detail::digest_equal(expected, actual)) {
         throw std::invalid_argument("arena SHA-256 does not match the manifest");
     }
     return data;
@@ -318,22 +349,31 @@ struct Source {
     std::uint64_t size;
 };
 
-void cleanup_created(const std::string& path, const struct stat& initial) noexcept {
+#ifndef _WIN32
+void cleanup_created(const NativePath& path, const struct stat& initial) noexcept {
     struct stat current {};
     if (::lstat(path.c_str(), &current) == 0 &&
         current.st_dev == initial.st_dev && current.st_ino == initial.st_ino) {
         (void)::unlink(path.c_str());
     }
 }
+#endif
 
-void write_arena(const std::string& path, const std::vector<Source>& sources) {
+void write_arena(const NativePath& path, const std::vector<Source>& sources) {
+#ifdef _WIN32
+    auto file = windows::File::create_exclusive(path);
+#else
     Fd file(::open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_CREAT | O_EXCL, 0600));
     struct stat initial {};
     if (::fstat(file.get(), &initial) < 0) io_error();
+#endif
     try {
         for (const auto& source : sources) {
             for (std::size_t position = 0; position < static_cast<std::size_t>(source.size);) {
                 const auto take = std::min(chunk_bytes, static_cast<std::size_t>(source.size) - position);
+#ifdef _WIN32
+                position += file.write(source.bytes + position, take);
+#else
                 const auto count = ::write(file.get(), source.bytes + position, take);
                 if (count < 0) {
                     if (errno == EINTR) continue;
@@ -341,14 +381,23 @@ void write_arena(const std::string& path, const std::vector<Source>& sources) {
                 }
                 if (count == 0) throw IoError{EIO};
                 position += static_cast<std::size_t>(count);
+#endif
             }
         }
+#ifdef _WIN32
+        file.sync();
+#else
         while (::fsync(file.get()) < 0) {
             if (errno != EINTR) io_error();
         }
+#endif
         file.close_checked();
     } catch (...) {
+#ifdef _WIN32
+        file.delete_on_close();
+#else
         cleanup_created(path, initial);
+#endif
         throw;
     }
 }

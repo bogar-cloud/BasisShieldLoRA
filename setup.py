@@ -1,4 +1,4 @@
-"""Build the Linux C++20 extension, with an explicit optional CUDA profile."""
+"""Build the Linux/Windows C++20 extension and optional CUDA profile."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from setuptools import setup
 ROOT = Path(__file__).resolve().parent
 BINDINGS = ("verify", "steps", "roles", "operators", "arena", "basis")
 QWEN_BINDINGS = ("qwen_rope", "qwen_cache", "qwen_attention", "qwen_swiglu", "qwen_decode")
+CUDA_SOURCES = ("cuda_ops", "cuda_qwen2_runtime", "cuda_qwen2_kernels")
 
 
 @dataclass(frozen=True)
@@ -49,15 +50,15 @@ def _available_compiler_environment() -> None:
                 os.environ[variable] = shlex.join([executable, *configured[1:]])
 
 
-def _cuda_toolchain() -> _CudaToolchain:
-    explicit_root = os.environ.get("CUDA_HOME")
+def _cuda_toolchain(*, windows: bool) -> _CudaToolchain:
+    explicit_root = os.environ.get("CUDA_HOME") or (os.environ.get("CUDA_PATH") if windows else None)
     explicit_nvcc = os.environ.get("NVCC")
     if explicit_nvcc:
         nvcc = shutil.which(os.path.expanduser(explicit_nvcc))
     elif explicit_root:
-        nvcc = shutil.which(str(Path(explicit_root).expanduser() / "bin" / "nvcc"))
+        nvcc = shutil.which(str(Path(explicit_root).expanduser() / "bin" / ("nvcc.exe" if windows else "nvcc")))
     else:
-        nvcc = shutil.which("nvcc") or shutil.which("/usr/local/cuda/bin/nvcc")
+        nvcc = shutil.which("nvcc") or (None if windows else shutil.which("/usr/local/cuda/bin/nvcc"))
     if not nvcc:
         raise RuntimeError(
             "SHIELDTORCH_CUDA=1 requires NVIDIA nvcc. Install the CUDA Toolkit "
@@ -68,13 +69,17 @@ def _cuda_toolchain() -> _CudaToolchain:
     root = Path(explicit_root).expanduser().resolve() if explicit_root else compiler.parent.parent
     triplet = sysconfig.get_config_var("MULTIARCH")
     roots = [root]
-    if not explicit_root and Path(nvcc).absolute().parent == Path("/usr/bin"):
+    if not windows and not explicit_root and Path(nvcc).absolute().parent == Path("/usr/bin"):
         # A distribution-managed nvcc may live behind a wrapper while the
         # accompanying headers and libraries are installed in normal /usr.
         roots.append(Path("/usr"))
     include_candidates: list[Path] = []
     library_candidates: list[Path] = []
     for candidate in roots:
+        if windows:
+            include_candidates.append(candidate / "include")
+            library_candidates.extend([candidate / "lib" / "x64", candidate / "lib"])
+            continue
         target_dirs = sorted((candidate / "targets").glob("*-linux"))
         include_candidates.extend([candidate / "include", *(d / "include" for d in target_dirs)])
         library_candidates.extend([candidate / "lib64", candidate / "lib", *(d / "lib" for d in target_dirs)])
@@ -85,11 +90,12 @@ def _cuda_toolchain() -> _CudaToolchain:
         return tuple(dict.fromkeys(str(path) for path in paths if any((path / f).is_file() for f in files)))
 
     includes = matching(include_candidates, ("cuda_runtime.h", "cublas_v2.h"))
-    libs = matching(library_candidates, ("libcudart.so", "libcublas.so"))
+    library_names = ("cudart.lib", "cublas.lib") if windows else ("libcudart.so", "libcublas.so")
+    libs = matching(library_candidates, library_names)
     if not all(any((Path(path) / f).is_file() for path in includes) for f in ("cuda_runtime.h", "cublas_v2.h")):
         raise RuntimeError("CUDA runtime and cuBLAS development headers are missing; check CUDA_HOME")
-    if not all(any((Path(path) / f).is_file() for path in libs) for f in ("libcudart.so", "libcublas.so")):
-        raise RuntimeError("CUDA runtime and cuBLAS shared linker libraries are missing; check CUDA_HOME")
+    if not all(any((Path(path) / f).is_file() for path in libs) for f in library_names):
+        raise RuntimeError("CUDA runtime and cuBLAS linker libraries are missing; check CUDA_HOME")
 
     arch_text = os.environ.get("SHIELDTORCH_CUDA_ARCH", "75")
     arch = tuple(dict.fromkeys(part.strip() for part in arch_text.replace(";", ",").split(",")))
@@ -108,22 +114,27 @@ def _configuration() -> dict:
         if _flag("SHIELDTORCH_SANITIZE") or cuda_requested:
             raise RuntimeError("SHIELDTORCH_SANITIZE and SHIELDTORCH_CUDA require a native build")
         return {}
-    if not sys.platform.startswith("linux"):
+    windows = sys.platform == "win32"
+    if not windows and not sys.platform.startswith("linux"):
         raise RuntimeError(
-            "the shieldtorch native build requires Linux; set SHIELDTORCH_BUILD_NATIVE=0 "
+            "the shieldtorch native build supports Linux and Windows; set SHIELDTORCH_BUILD_NATIVE=0 "
             "only to build the legacy Python facade"
         )
 
     from pybind11.setup_helpers import Pybind11Extension, build_ext
 
-    _available_compiler_environment()
+    if not windows:
+        _available_compiler_environment()
     sanitize = _flag("SHIELDTORCH_SANITIZE")
     partial = _flag("SHIELDTORCH_DEV_PARTIAL_NATIVE")
+    if windows and sanitize:
+        raise RuntimeError("the combined ASan/UBSan build profile is available on Linux only")
     if cuda_requested and sanitize:
         raise RuntimeError("build SHIELDTORCH_CUDA and SHIELDTORCH_SANITIZE in separate environments")
-    cuda = _cuda_toolchain() if cuda_requested else None
-    if cuda and not (ROOT / "native/cuda_ops.cu").is_file():
-        raise RuntimeError("SHIELDTORCH_CUDA=1 requires native/cuda_ops.cu")
+    cuda = _cuda_toolchain(windows=windows) if cuda_requested else None
+    cuda_relpaths = tuple(f"native/{name}.cu" for name in CUDA_SOURCES) if cuda else ()
+    if missing_cuda := [path for path in cuda_relpaths if not (ROOT / path).is_file()]:
+        raise RuntimeError("incomplete CUDA native sources: " + ", ".join(missing_cuda))
     core = tuple(name for name in BINDINGS if (ROOT / f"native/{name}.cpp").is_file())
     qwen = tuple(name for name in QWEN_BINDINGS if (ROOT / f"native/{name}.cpp").is_file())
     if not partial and core != BINDINGS:
@@ -135,7 +146,9 @@ def _configuration() -> dict:
     macros = [(f"SHIELDTORCH_BIND_{name.upper()}", "1") for name in present]
     if cuda:
         macros.append(("SHIELDTORCH_BIND_CUDA", "1"))
-    compile_flags = ["-O3", "-g0"]
+    if windows:
+        macros.extend((("NOMINMAX", "1"), ("WIN32_LEAN_AND_MEAN", "1")))
+    compile_flags = ["/O2", "/utf-8"] if windows else ["-O3", "-g0"]
     link_flags: list[str] = []
     if sanitize:
         macros.append(("SHIELDTORCH_SANITIZED", "1"))
@@ -143,9 +156,9 @@ def _configuration() -> dict:
         compile_flags = ["-O1", "-g", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all", *link_flags]
 
     class NativeBuildExt(build_ext):
-        def _compile_cuda(self, extension):
-            source = ROOT / "native/cuda_ops.cu"
-            target = Path(self.build_temp) / "native" / "cuda_ops.o"
+        def _compile_cuda(self, extension, relpath):
+            source = ROOT / relpath
+            target = Path(self.build_temp) / Path(relpath).with_suffix(".obj" if windows else ".o")
             target.parent.mkdir(parents=True, exist_ok=True)
             dependencies = (source, *(ROOT / path for path in extension.depends))
             if self.force or not target.exists() or any(
@@ -153,7 +166,7 @@ def _configuration() -> dict:
             ):
                 command = [
                     cuda.nvcc, "-std=c++20", "-O3", "-c", str(source), "-o", str(target),
-                    "-Xcompiler=-fPIC,-fvisibility=hidden,-g0",
+                    "-Xcompiler=/MD,/O2,/EHsc,/utf-8" if windows else "-Xcompiler=-fPIC,-fvisibility=hidden,-g0",
                 ]
                 if cuda.host_compiler:
                     command.extend(["-ccbin", cuda.host_compiler])
@@ -182,10 +195,10 @@ def _configuration() -> dict:
             if current != profile:
                 self.force = True
                 self.compiler.force = True
-            if cuda is not None:
-                self._compile_cuda(extension)
+            for path in cuda_relpaths:
+                self._compile_cuda(extension, path)
             super().build_extension(extension)
-            if not sanitize:
+            if not windows and not sanitize:
                 strip = shutil.which("strip")
                 if strip is None:
                     raise RuntimeError("release build requires binutils strip")
@@ -200,12 +213,13 @@ def _configuration() -> dict:
             depends=sorted(
                 p.relative_to(ROOT).as_posix()
                 for p in (ROOT / "native").rglob("*")
-                if p.is_file() and (p.suffix in (".h", ".hpp") or (cuda and p.name == "cuda_ops.cu"))
-            ),
+                if p.is_file() and p.suffix in (".h", ".hpp")
+            ) + list(cuda_relpaths),
             cxx_std=20,
-            libraries=["crypto", *(["cudart", "cublas"] if cuda else [])],
+            include_dirs=[str(ROOT / "native" / "include")],
+            libraries=["bcrypt" if windows else "crypto", *(["cudart", "cublas"] if cuda else [])],
             library_dirs=list(cuda.library_dirs) if cuda else [],
-            runtime_library_dirs=list(cuda.library_dirs) if cuda else [],
+            runtime_library_dirs=list(cuda.library_dirs) if cuda and not windows else [],
             define_macros=macros,
             extra_compile_args=compile_flags,
             extra_link_args=link_flags,

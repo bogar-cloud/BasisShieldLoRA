@@ -1,14 +1,14 @@
 # ShieldTorch native inference
 
-The Linux C++20 extension `shieldtorch._core` uses pybind11 and OpenSSL
-libcrypto. It provides streaming bundle size and SHA-256 verification,
-structural role checks, a host `TokenStepContext`, a flat tensor arena,
-and native Linear and RMSNorm operators. The legacy linear graph runs on
-CPU. The Qwen2 graph adds FP16 weight storage, causal attention with a
-KV cache, and optional CUDA for Linear and RMSNorm. Both graphs use NumPy
-buffers without importing or falling back to PyTorch or Transformers.
-The older PyTorch compatibility facade and its converter mode remain
-separate.
+The C++20 extension `shieldtorch._core` uses pybind11 and provides
+streaming bundle size and SHA-256 verification, structural role checks,
+host-side `TokenStepContext`, a flat tensor arena and native numerical
+operators. It uses OpenSSL libcrypto on Linux and Windows CNG (BCrypt)
+on Windows. The legacy linear graph runs on CPU. The Qwen2 graph has a
+CPU reference backend and an optional CUDA backend that keeps weights,
+activations and the KV cache on the GPU. Both graphs take NumPy inputs
+and neither imports nor falls back to PyTorch or Transformers. The
+older PyTorch compatibility facade and its converter mode are separate.
 
 ## Install and verify on Linux
 
@@ -68,6 +68,47 @@ git archive HEAD | tar -x -C "$work"
 The leak detector is disabled for this instrumented-extension test under
 an unsanitized Python. Do not mix the Release and sanitizer build trees.
 
+## Build and smoke-test on Windows
+
+Use x64 CPython 3.11 or newer and Visual Studio 2022 Build Tools with
+**Desktop development with C++** (MSVC and a Windows SDK). Run from the
+repo root in an x64 Developer PowerShell:
+
+```powershell
+py -3.12 -m venv .venv-native
+$python = ".\.venv-native\Scripts\python.exe"
+& $python -m pip install setuptools wheel 'pybind11>=2.13.6,<4' numpy pytest safetensors ml-dtypes
+$env:SHIELDTORCH_CUDA = '0'
+$env:SHIELDTORCH_SANITIZE = '0'
+& $python setup.py build_ext --inplace --force
+$env:SHIELDTORCH_REQUIRE_NATIVE = '1'
+& $python -m pytest -q tests/test_shieldtorch_native_core.py tests/test_shieldtorch_qwen_roundtrip.py
+```
+
+This targets MSVC `/O2` and the system BCrypt library for SHA-256 and
+HMAC-SHA-256; it does not require OpenSSL, `strip` or `readelf`. The
+combined ASan/UBSan profile is Linux-only. The checkout smoke commands
+above are for the unkeyed profile. The optional key-file packing CLI
+still requires POSIX file permissions.
+
+If building CUDA on Windows, use an NVIDIA toolkit compatible with the
+installed MSVC toolset. Set `CUDA_HOME` if the installer did not set
+`CUDA_PATH`. Set `SHIELDTORCH_CUDA_DLL_DIR` to the **absolute** trusted
+toolkit directory that contains its CUDA DLLs (`bin` or `bin\x64`,
+depending on the toolkit). Then, in the same shell:
+
+```powershell
+$env:SHIELDTORCH_CUDA = '1'
+$env:SHIELDTORCH_CUDA_ARCH = '75'
+& $python setup.py build_ext --inplace --force
+& $python -c "from shieldtorch import _core; assert _core.cuda_available(0) and _core.CudaQwen2"
+$env:SHIELDTORCH_REQUIRE_CUDA = '1'
+& $python -m pytest -q tests/test_shieldtorch_qwen_cuda.py
+```
+
+Windows build and test commands are provided for reproduction. The GTX
+1660 Ti measurements below are Linux results, not Windows validation.
+
 ## Pack weights and verify the bundle
 
 Install the `[pack]` extra for Safetensors. The reproducible CPU profile
@@ -108,6 +149,13 @@ operator-controlled, read-only snapshot. An unsigned manifest found next
 to the weights does not establish their authenticity. The role guard
 validates structure; it does not authenticate a caller's system text or
 guarantee protection from semantic prompt injection.
+
+Use `TokenStepContext.new_session()` (or its native counterpart) for an
+independent host-side generation context. It starts at step zero with a
+fresh 32-byte nonce from the OS random source. Advancing or rewinding the
+same context preserves its nonce, and neither operation synchronizes a GPU.
+The nonce is a session identifier, not a credential or replay protection
+by itself. It does not change model outputs or replace manifest validation.
 
 ## Supported native conversion
 
@@ -229,10 +277,10 @@ python - <<'PY'
 import sys
 from shieldtorch import _core
 
-if not hasattr(_core, "cuda_available") or not _core.cuda_available(0):
-    raise SystemExit("Native CUDA device 0 is not available")
+if not hasattr(_core, "CudaQwen2") or not _core.cuda_available(0):
+    raise SystemExit("Native Qwen2 CUDA graph or device 0 is not available")
 assert "torch" not in sys.modules and "transformers" not in sys.modules
-print("Native CUDA device 0 is available")
+print("Native Qwen2 CUDA graph is available on device 0")
 PY
 ```
 
@@ -332,6 +380,7 @@ tokenizer = Tokenizer.from_file(str(snapshot / "tokenizer.json"))
 ids = np.array([tokenizer.encode(prompt, add_special_tokens=False).ids], dtype=np.int64)
 out = model.generate(ids, max_new_tokens=8, do_sample=False)
 assert gate.ready and "torch" not in sys.modules and "transformers" not in sys.modules
+print("Prompt IDs:", ids[0].tolist())
 print(tokenizer.decode(out[0, ids.shape[1]:].tolist(), skip_special_tokens=True))
 PY
 ```
@@ -351,12 +400,32 @@ Hugging Face architectures are not supported. FP16 describes weight
 storage, not end-to-end FP16 computation or bit-for-bit parity with a
 different runtime.
 
-On `cuda:0`, the Linear and RMSNorm parameters stay resident on the GPU
-and math accumulates in FP32. Activations cross the CPU/GPU boundary for
-those operators. The embedding lookup, RoPE, attention, the elementwise
-parts of SwiGLU, and KV cache stay on the host. This hybrid path is not a
-fully GPU-resident generation engine. Start with a short prompt and output;
-GPU headroom and host memory for activations and KV cache still matter.
+On `cuda:0`, the complete Qwen2 graph runs on the device: embeddings,
+projections, RMSNorm, RoPE, causal GQA, the KV cache, SwiGLU, and greedy
+token selection. The verified model weights are uploaded once.
+`forward()` uploads the token IDs and returns full FP32 NumPy logits,
+shaped `[1, tokens, vocabulary]`. `generate()` uploads the prompt once,
+runs batched prefill, and copies back only one selected token per decode
+step for the EOS check and returned NumPy IDs. Intermediate tensors do
+not cross the CPU/GPU boundary within or between layers.
+
+Weights retain their stored FP16 or FP32 dtype. FP16 projections cast
+their inputs to FP16 on device and accumulate in FP32. RoPE, attention,
+RMSNorm, residual and SwiGLU state, and the KV cache use FP32. Compare
+logits numerically, not bit-for-bit across CPU and CUDA. The existing
+optional projection basis remains supported; there is no per-token KV
+rotation or lattice hash in the generation loop.
+
+The GPU allocates a fresh cache for each call. Its size, excluding
+weights and workspaces, is
+`2 × layers × capacity × kv_heads × head_dim × 4 bytes`. Capacity is the
+prompt length for `forward()`, or prompt length plus requested tokens
+minus one for nonempty `generate()`. Consequently, asking for a large
+token budget can allocate more VRAM even when EOS stops generation early.
+Full `forward()` also holds logits for every prompt position, while
+`generate()` needs only the last position. Start with short prompts and
+modest output budgets on a 6 GiB card. The configured context window
+is an upper bound, not a guarantee of available VRAM.
 
 The native converter also accepts an explicit `Qwen2ForCausalLM` or
 `AutoModelForCausalLM` import with
@@ -369,12 +438,14 @@ manifest that covers the rewritten module and do not stage the previous
 `bundle_manifest.json` as a model input. The converter does not pack
 weights or execute arbitrary Hugging Face model code.
 
-### Verified full-size GTX 1660 Ti smoke
+### Historical GTX 1660 Ti smoke: hybrid backend
 
-The native `sm_75` build ran cached Qwen2.5-1.5B-Instruct revision
+The prior native `sm_75` build ran cached Qwen2.5-1.5B-Instruct revision
 `989aa7980e4cf806f80c7fef2b1adb7bc71aa306` (code commit
 `85c4613f20574493f144890dff3be5a0005f7b3b`) on a GTX 1660 Ti with CUDA Toolkit 13.4.92
-and driver 615.71.09. The locally packed FP16 arena was 3,087,428,608 bytes.
+and driver 615.71.09. Linear and RMSNorm ran on the GPU; the CPU still
+handled attention and the KV cache. The locally packed FP16 arena was
+3,087,428,608 bytes.
 The bundle reached `ready` in 39.92 s (including verification and weight upload).
 With 38 input tokens, greedy generation produced `323` for `17 × 19` in
 1.15 s (three number tokens and EOS). The sampled whole-device peak was
@@ -383,3 +454,76 @@ ran with imports of PyTorch and Transformers blocked. This is a one-prompt
 functional smoke test, not a throughput or production-load benchmark.
 
 The previous PyTorch benchmark measures a different path.
+
+### Matched GTX 1660 Ti benchmark
+
+The hybrid and GPU-resident builds used the same Qwen2.5-1.5B-Instruct
+checkpoint, FP16 arena, and 26-token prompt from the text example above.
+Both ran on the GTX 1660 Ti (`sm_75`, CUDA 13.4.92, driver 615.71.09,
+NumPy 2.5.5) with PyTorch and Transformers imports blocked. Each build
+ran one warmup and five timed calls. Times include prefill, decode, and
+returning the token IDs to the host; bundle verification and loading
+are timed separately.
+
+| Generated tokens | Hybrid median | GPU-resident median | Speedup | End-to-end tokens/s (hybrid → resident) | Peak whole-card VRAM (hybrid → resident) |
+|---|---:|---:|---:|---:|---:|
+| 16 (fixed length, EOS ignored) | 1.508 s | 0.637 s | 2.37× | 10.61 → 25.12 | 4,267 → 4,125 MiB |
+| 8 (short comparison) | 1.023 s | 0.477 s | 2.14× | 7.82 → 16.75 | 4,273 → 4,123 MiB |
+
+The fixed-length comparison passed with identical IDs on both builds:
+`[16,22,3039,220,16,24,374,220,18,17,18,13,151645,198,151643,33975]`.
+Both decoded `17 times 19 is 323.` before EOS; the fixed-length run
+continues after EOS. The 8-token run matched the first eight IDs on
+both builds, but its checker exited 1 because it was given expected
+IDs from the different historical prompt. That row records observed
+token parity and timing, not a passed answer check.
+
+VRAM is the sampled whole-card peak, including the desktop. Starting
+VRAM was 845 → 847 MiB for the 16-token run (+3,422 → +3,278 MiB above
+the respective starting values) and 854 → 877 MiB for the 8-token run
+(+3,419 → +3,246 MiB). Verify/load took 34.62 → 33.00 s and
+37.38 → 35.73 s, respectively. All nine separate CUDA functional tests
+passed on the GTX.
+
+SHA-256 provenance for these measurements:
+
+- Trusted manifest: `c26b774f624d2c5c6fc07e1a4117d241af120b45ed1eeb8b86491ca56f230811`
+- Hybrid native binary: `4df6f78133b3d01a71d8035207dd08458afc196de2246e053513549fa7c4a4b2`
+- GPU-resident native binary (built from a patched checkout): `bb5a25400e27f28aa5fb0ccc7d938181021a73334a097ffcefdd04a9643fbe26`
+
+### Reproduce a before/after CUDA comparison
+
+Build the previous hybrid revision (`1b613e0340996bc3532c9e96ae46b161a20ed065`)
+and this revision in separate checkouts using the same Python environment,
+CUDA toolkit and `SHIELDTORCH_CUDA_ARCH=75`. Reuse the **same** local
+FP16 bundle and separately trusted manifest for both builds. Save the
+`Prompt IDs` printed by the text example as a flat JSON array in
+`$PROMPT_IDS_JSON`. The text example uses 26 input tokens with the
+listed Qwen2.5 tokenizer. Pass `--expected-new-token-ids` only if you
+have recorded the expected IDs for the exact prompt and checkpoint.
+
+```bash
+python scripts/benchmark_native_qwen2.py \
+  --baseline-checkout "$BASELINE_CHECKOUT" --candidate-checkout "$PWD" \
+  --bundle "$BUNDLE_DIR" --trusted-manifest "$TRUSTED_MANIFEST" \
+  --input-ids-file "$PROMPT_IDS_JSON" \
+  --gpu 0 --max-new-tokens 8 --warmup 1 --repeats 5
+```
+
+The runner uses separate processes pinned to the same physical GPU. It
+measures end-to-end generation (including prefill), reports verify/load
+time separately, and samples whole-device VRAM with `nvidia-smi`
+(including desktop usage, not allocator accounting). It blocks imports
+of PyTorch and Transformers. Compare medians only when both builds
+return the same token IDs, and do not use the historical single
+1.15 s sample as a speedup denominator. To measure a longer fixed
+workload independently, use `--ignore-eos --max-new-tokens 16` and omit
+`--expected-new-token-ids`. This runner does not measure TTFT or
+isolated decode throughput.
+
+To run the tiny-model acceptance tests and fail if CUDA is unavailable:
+
+```bash
+SHIELDTORCH_REQUIRE_NATIVE=1 SHIELDTORCH_REQUIRE_CUDA=1 \
+  python -m pytest -q tests/test_shieldtorch_qwen_cuda.py
+```

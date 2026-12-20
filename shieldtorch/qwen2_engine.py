@@ -1,7 +1,8 @@
 """Batch-one Qwen2 causal inference over the verified native arena.
 
-The C++ extension runs the numerical primitives and greedy decode loop. NumPy
-carries host activations; CUDA runtimes offload Linear and RMSNorm only.
+CPU inference runs C++ numerical primitives over host NumPy activations.
+The optional CUDA graph keeps intermediates and the KV cache on the device;
+NumPy arrays are used only at its input and result boundary.
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ from .qwen2_config import validate_qwen2_arena, validate_qwen2_config
 _FP32 = np.dtype(np.float32)
 _DEFAULT_EOS = object()
 _MAX_LOGIT_ELEMENTS = 1 << 27
+_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
 
 
 @dataclass(frozen=True)
@@ -53,6 +55,19 @@ class Qwen2CausalLM:
         self._positions = config["max_position_embeddings"]
         self._theta = config["rope_theta"]
         self._eos = self._normalize_eos(config.get("eos_token_id"))
+        self._cuda_model = None
+        if runtime.device != "cpu":
+            slots = {config[name] for name in ("embedding_slot", "norm_slot", "lm_head_slot")}
+            for layer in config["layers"]:
+                slots.update((layer["input_norm"], layer["post_attention_norm"]))
+                for name in _PROJECTIONS:
+                    spec = layer[name]
+                    slots.add(spec["weight_slot"])
+                    if spec["bias_slot"] is not None:
+                        slots.add(spec["bias_slot"])
+            self._cuda_model = runtime._bind_cuda_qwen2(config, slots)
+            return
+
         eps = config["rms_norm_eps"]
 
         def projection(layer: dict, name: str) -> Linear:
@@ -67,16 +82,14 @@ class Qwen2CausalLM:
             _Block(
                 runtime.rmsnorm(layer["input_norm"], eps),
                 runtime.rmsnorm(layer["post_attention_norm"], eps),
-                *(projection(layer, name) for name in (
-                    "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"
-                )),
+                *(projection(layer, name) for name in _PROJECTIONS),
             )
             for layer in config["layers"]
         )
 
     @property
     def device(self) -> str:
-        """Device used by Linear and RMSNorm. The cache and GQA are host-side."""
+        """Device selected for the complete Qwen2 graph and its KV cache."""
         return self._runtime.device
 
     def _normalize_eos(self, value) -> tuple[int, ...]:
@@ -156,8 +169,11 @@ class Qwen2CausalLM:
         ids = self._input(input_ids)
         if ids.size * self._vocab > _MAX_LOGIT_ELEMENTS:
             raise ValueError("Qwen2 forward would allocate too many logit elements")
-        context = _core.TokenStepContext()
-        logits = self._step(ids, self._cache(ids.size), context, last_only=False)
+        if self._cuda_model is not None:
+            logits = self._cuda_model.forward(ids)
+        else:
+            context = _core.TokenStepContext()
+            logits = self._step(ids, self._cache(ids.size), context, last_only=False)
         return Qwen2Output(logits[None, :, :])
 
     def __call__(self, input_ids) -> Qwen2Output:
@@ -182,6 +198,8 @@ class Qwen2CausalLM:
         eos = self._eos if eos_token_id is _DEFAULT_EOS else self._normalize_eos(eos_token_id)
         if max_new_tokens == 0:
             return ids.reshape(1, -1)
+        if self._cuda_model is not None:
+            return self._cuda_model.generate(ids, max_new_tokens, eos)
 
         # The last prediction is returned but need not itself enter the KV cache.
         cache = self._cache(ids.size + max_new_tokens - 1)

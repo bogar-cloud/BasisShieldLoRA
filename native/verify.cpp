@@ -1,22 +1,26 @@
 #include <pybind11/pybind11.h>
 
-#include <openssl/crypto.h>
-#include <openssl/evp.h>
+#include "sha256_platform.hpp"
 
+#ifdef _WIN32
+#include "windows_file.hpp"
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
-#include <array>
 #include <cerrno>
 #include <cstdint>
-#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#include <set>
+#endif
 
 namespace py = pybind11;
 namespace shieldtorch {
@@ -26,13 +30,19 @@ constexpr std::size_t kMaxPath = 1024;
 constexpr std::size_t kMaxFiles = 16384;
 constexpr std::uint64_t kMaxSize = UINT64_C(0x7fffffffffffffff);
 constexpr std::size_t kBufferSize = 1U << 20;
-using Digest = std::array<unsigned char, 32>;
+using Digest = detail::Sha256Digest;
+#ifdef _WIN32
+using NativePath = std::wstring;
+#else
+using NativePath = std::string;
+#endif
 
 class VerificationError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
 
+#ifndef _WIN32
 struct IoError {
     int number;
     std::string path;
@@ -62,6 +72,7 @@ public:
 private:
     int fd_;
 };
+#endif
 
 struct Member {
     std::string name;
@@ -70,12 +81,16 @@ struct Member {
     Digest digest;
 };
 
-std::string filesystem_root(const py::handle root) {
+NativePath filesystem_root(const py::handle root) {
     if (!PyUnicode_Check(root.ptr())) throw py::type_error("bundle root must be a string");
+#ifdef _WIN32
+    const auto path = root.cast<NativePath>();
+#else
     const py::object encoded = py::reinterpret_steal<py::object>(PyUnicode_EncodeFSDefault(root.ptr()));
     if (!encoded) throw py::error_already_set();
-    const auto path = encoded.cast<std::string>();
-    if (path.empty() || path.find('\0') != std::string::npos) {
+    const auto path = encoded.cast<NativePath>();
+#endif
+    if (path.empty() || path.find(NativePath::value_type{0}) != NativePath::npos) {
         throw py::value_error("bundle root must be a nonempty path");
     }
     return path;
@@ -86,6 +101,23 @@ unsigned int hex_digit(char c) {
     if (c >= 'a' && c <= 'f') return static_cast<unsigned int>(c - 'a') + 10U;
     throw py::value_error("sha256 must be 64 lowercase hexadecimal characters");
 }
+
+#ifdef _WIN32
+bool is_dos_device_component(std::string_view component) {
+    auto stem = component.substr(0, component.find('.'));
+    while (!stem.empty() && stem.back() == ' ') stem.remove_suffix(1);
+    std::string device(stem);
+    for (auto& ch : device) {
+        if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+    }
+    if (device == "CON" || device == "PRN" || device == "AUX" || device == "NUL" ||
+        device == "CONIN$" || device == "CONOUT$") return true;
+    if (!device.starts_with("COM") && !device.starts_with("LPT")) return false;
+    const auto suffix = std::string_view(device).substr(3);
+    return (suffix.size() == 1 && suffix[0] >= '1' && suffix[0] <= '9') ||
+        suffix == "\xC2\xB9" || suffix == "\xC2\xB2" || suffix == "\xC2\xB3";
+}
+#endif
 
 Member make_member(const py::handle path, const py::handle size, const py::handle digest) {
     if (!PyUnicode_CheckExact(path.ptr())) throw py::type_error("bundle path must be a string");
@@ -102,6 +134,12 @@ Member make_member(const py::handle path, const py::handle size, const py::handl
         if (part.empty() || part == "." || part == "..") {
             throw py::value_error("bundle paths must be canonical, relative POSIX paths");
         }
+#ifdef _WIN32
+        if (part.find_first_of("<>\"|?*") != part.npos || part.back() == '.' || part.back() == ' ' ||
+            is_dos_device_component(part)) {
+            throw VerificationError("unsupported Windows bundle path: " + name);
+        }
+#endif
         components.emplace_back(part);
         if (next == view.npos) break;
         offset = next + 1;
@@ -126,6 +164,7 @@ Member make_member(const py::handle path, const py::handle size, const py::handl
     return Member{name, std::move(components), static_cast<std::uint64_t>(bytes), decoded};
 }
 
+#ifndef _WIN32
 struct stat fstat_checked(int fd, const std::string& label) {
     struct stat item {};
     if (::fstat(fd, &item) != 0) io_error(label);
@@ -189,60 +228,120 @@ Fd open_member(int root, const Member& member) {
     }
     return owned;
 }
+#else
+struct WindowsNameLess {
+    bool operator()(const std::wstring& left, const std::wstring& right) const {
+        const auto order = CompareStringOrdinal(left.c_str(), static_cast<int>(left.size()),
+                                                right.c_str(), static_cast<int>(right.size()), TRUE);
+        if (order == 0) throw std::runtime_error("could not compare Windows bundle paths");
+        return order == CSTR_LESS_THAN;
+    }
+};
 
-void verify_one(int root, const Member& member, std::vector<unsigned char>& buffer) {
+windows::File open_bundle_root(const NativePath& root) {
+    auto opened = windows::File::open_path(root, true);
+    if (!opened.is_plain(true)) {
+        throw VerificationError("expected a real, non-symlink bundle directory");
+    }
+    return opened;
+}
+
+windows::File open_member(const windows::File& root, const Member& member) {
+    windows::File owned;
+    const auto* parent = &root;
+    for (std::size_t i = 0; i < member.components.size(); ++i) {
+        const bool leaf = i + 1 == member.components.size();
+        auto component = windows::utf8_to_wide(member.components[i]);
+        auto opened = windows::File::open_member(*parent, component, !leaf);
+        if (!opened.is_plain(!leaf)) {
+            throw VerificationError((leaf ? "expected a regular, non-symlink bundle file: "
+                                          : "expected a real, non-symlink bundle directory: ") + member.name);
+        }
+        owned = std::move(opened);
+        parent = &owned;
+    }
+    return owned;
+}
+#endif
+
+#ifdef _WIN32
+void verify_one(const windows::File& root, const Member& member, std::vector<unsigned char>& buffer) {
+#else
+void verify_one(const Fd& root, const Member& member, std::vector<unsigned char>& buffer) {
+#endif
+#ifdef _WIN32
     const auto file = open_member(root, member);
+    const auto observed = file.stat();
+    if (observed.size != member.size) {
+#else
+    const auto file = open_member(root.get(), member);
     const auto observed = fstat_checked(file.get(), member.name);
     if (!S_ISREG(observed.st_mode)) {
         throw VerificationError("expected a regular, non-symlink bundle file: " + member.name);
     }
     if (observed.st_size < 0 || static_cast<std::uint64_t>(observed.st_size) != member.size) {
+#endif
         throw VerificationError("exact_byte_size mismatch for " + member.name);
     }
-    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> md(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-    if (!md || EVP_DigestInit_ex(md.get(), EVP_sha256(), nullptr) != 1) {
-        throw std::runtime_error("OpenSSL SHA-256 initialization failed");
-    }
+    detail::Sha256 md;
     std::uint64_t total = 0;
     for (;;) {
+#ifdef _WIN32
+        const auto count = file.read(buffer.data(), buffer.size());
+#else
         const auto n = ::read(file.get(), buffer.data(), buffer.size());
         if (n < 0) {
             if (errno == EINTR) continue;
             io_error(member.name);
         }
-        if (n == 0) break;
         const auto count = static_cast<std::size_t>(n);
+#endif
+        if (count == 0) break;
         if (count > member.size - total) {
             throw VerificationError("bundle member changed size while reading: " + member.name);
         }
         total += count;
-        if (EVP_DigestUpdate(md.get(), buffer.data(), count) != 1) {
-            throw std::runtime_error("OpenSSL SHA-256 update failed");
-        }
+        md.update(buffer.data(), count);
     }
+#ifdef _WIN32
+    if (total != member.size || !(observed == file.stat())) {
+#else
     if (total != member.size || !same_observation(observed, fstat_checked(file.get(), member.name))) {
+#endif
         throw VerificationError("bundle member changed while reading: " + member.name);
     }
     Digest actual{};
-    unsigned int length = 0;
-    if (EVP_DigestFinal_ex(md.get(), actual.data(), &length) != 1 || length != actual.size()) {
-        throw std::runtime_error("OpenSSL SHA-256 finalization failed");
-    }
-    if (CRYPTO_memcmp(actual.data(), member.digest.data(), actual.size()) != 0) {
+    md.finish(actual);
+    if (!detail::digest_equal(actual, member.digest)) {
         throw VerificationError("SHA-256 mismatch for " + member.name);
     }
 }
 
-void run_verify(const std::string& root, const std::vector<Member>& members) {
+void run_verify(const NativePath& root, const std::vector<Member>& members) {
+#ifdef _WIN32
+    const std::string* member_name = nullptr;
+#endif
     try {
         const py::gil_scoped_release release;
         const auto handle = open_bundle_root(root);
         std::vector<unsigned char> buffer(kBufferSize);
-        for (const auto& member : members) verify_one(handle.get(), member, buffer);
+        for (const auto& member : members) {
+#ifdef _WIN32
+            member_name = &member.name;
+#endif
+            verify_one(handle, member, buffer);
+        }
+#ifdef _WIN32
+    } catch (const windows::IoError& error) {
+        const auto filename = member_name ? py::cast(*member_name) : py::cast(root);
+        PyErr_SetExcFromWindowsErrWithFilenameObject(PyExc_OSError, static_cast<int>(error.code), filename.ptr());
+        throw py::error_already_set();
+#else
     } catch (const IoError& error) {
         errno = error.number;
         PyErr_SetFromErrnoWithFilename(PyExc_OSError, error.path.c_str());
         throw py::error_already_set();
+#endif
     }
 }
 
@@ -270,7 +369,11 @@ void bind_verify(py::module_& module) {
             }
             std::vector<Member> members;
             members.reserve(count);
+#ifdef _WIN32
+            std::set<std::wstring, WindowsNameLess> names;
+#else
             std::unordered_set<std::string> names;
+#endif
             for (const auto row : sequence) {
                 if (!PyTuple_CheckExact(row.ptr()) && !PyList_CheckExact(row.ptr())) {
                     throw py::type_error("each bundle entry must be a list or tuple");
@@ -278,7 +381,13 @@ void bind_verify(py::module_& module) {
                 const auto fields = py::reinterpret_borrow<py::sequence>(row);
                 if (fields.size() != 3) throw py::value_error("each bundle entry must have three fields");
                 auto member = make_member(fields[0], fields[1], fields[2]);
+#ifdef _WIN32
+                if (!names.insert(fields[0].cast<std::wstring>()).second) {
+                    throw VerificationError("duplicate or case-equivalent Windows bundle member: " + member.name);
+                }
+#else
                 if (!names.insert(member.name).second) throw py::value_error("duplicate bundle member");
+#endif
                 members.emplace_back(std::move(member));
             }
             run_verify(filesystem_root(root), members);

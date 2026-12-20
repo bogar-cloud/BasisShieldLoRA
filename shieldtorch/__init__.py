@@ -8,6 +8,15 @@ objects when an application opts into the compatibility facade.
 from __future__ import annotations
 
 from importlib import import_module as _import_module
+import os as _os
+
+# CPython 3.8+ resolves extension dependencies using registered DLL search
+# paths, not PATH. CPU builds require no setting; CUDA users can explicitly
+# trust their NVIDIA toolkit's DLL directory for this process only.
+if _os.name == "nt" and (_cuda_dll_dir := _os.environ.get("SHIELDTORCH_CUDA_DLL_DIR")):
+    if not _os.path.splitdrive(_cuda_dll_dir)[0] or not _os.path.isabs(_cuda_dll_dir):
+        raise ValueError("SHIELDTORCH_CUDA_DLL_DIR must be an absolute Windows path")
+    _cuda_dll_handle = _os.add_dll_directory(_cuda_dll_dir)
 
 
 def _legacy_torch():

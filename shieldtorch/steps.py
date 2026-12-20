@@ -11,7 +11,8 @@ it uses an immutable C++ `uint64_t` and raises `OverflowError` on overflow.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from secrets import token_bytes
 
 __all__ = ["TokenStepContext"]
 
@@ -28,25 +29,34 @@ class TokenStepContext:
     """Immutable generation step, starting at zero.
 
     The step counts tokens already emitted in this session. Keep the return
-    value of :meth:`advance` as the next context. Independent sessions can
-    share a starting context because advancing never mutates it.
+    value of :meth:`advance` as the next context. Start each independent
+    session with a fresh context. The nonce identifies the session; it is
+    not a secret and does not provide replay protection on its own.
     """
 
     step: int = 0
+    nonce: bytes = field(default_factory=lambda: token_bytes(32), compare=False, repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _validate_nonnegative_int(self.step, "step")
+        if type(self.nonce) is not bytes or len(self.nonce) != 32:
+            raise ValueError("nonce must be exactly 32 bytes")
 
     def advance(self, count: int = 1) -> TokenStepContext:
         """Return the state after emitting `count` additional tokens."""
         _validate_nonnegative_int(count, "count")
         if count == 0:
             return self
-        return TokenStepContext(self.step + count)
+        return TokenStepContext(self.step + count, nonce=self.nonce)
 
     def reset(self) -> TokenStepContext:
-        """Return a context for a new session without changing this one."""
-        return self if self.step == 0 else TokenStepContext()
+        """Rewind this session. Use `new_session()` to mint a fresh nonce."""
+        return self if self.step == 0 else TokenStepContext(nonce=self.nonce)
+
+    @classmethod
+    def new_session(cls) -> TokenStepContext:
+        """Start a new session with an OS-generated nonce."""
+        return cls()
 
 
 def __getattr__(name: str):

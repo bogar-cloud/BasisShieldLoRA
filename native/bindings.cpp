@@ -15,6 +15,7 @@ void bind_qwen_attention(py::module_&);
 void bind_qwen_swiglu(py::module_&);
 void bind_qwen_decode(py::module_&);
 void bind_cuda(py::module_&);
+void bind_cuda_qwen2(py::module_&);
 }  // namespace shieldtorch
 
 PYBIND11_MODULE(_core, module) {
@@ -60,6 +61,7 @@ PYBIND11_MODULE(_core, module) {
 #ifdef SHIELDTORCH_BIND_CUDA
     module.attr("cuda_compiled") = true;
     shieldtorch::bind_cuda(module);
+    shieldtorch::bind_cuda_qwen2(module);
 #else
     module.attr("cuda_compiled") = false;
     module.def("cuda_available", [](int) { return false; }, py::arg("device") = 0);

@@ -1,9 +1,9 @@
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 
-#include <openssl/crypto.h>
-#include <openssl/evp.h>
-#include <openssl/hmac.h>
+#include "include/shieldtorch/input_basis_view.hpp"
+
+#include "sha256_platform.hpp"
 
 #include <array>
 #include <cmath>
@@ -85,12 +85,12 @@ void append_uint64(std::vector<unsigned char>& output, std::uint64_t value) {
 }
 
 struct PrngSeedMaterial {
-    std::array<unsigned char, kDigestBytes> digest{};
+    detail::Sha256Digest digest{};
     std::array<std::uint32_t, kDigestBytes / sizeof(std::uint32_t)> words{};
 
     ~PrngSeedMaterial() {
-        OPENSSL_cleanse(digest.data(), digest.size());
-        OPENSSL_cleanse(words.data(), sizeof(words));
+        detail::cleanse(digest.data(), digest.size());
+        detail::cleanse(words.data(), sizeof(words));
     }
 };
 
@@ -116,12 +116,8 @@ std::mt19937_64 seeded_generator(std::size_t width, const py::object& key,
     append_uint64(data, static_cast<std::uint64_t>(width));
 
     PrngSeedMaterial derived;
-    unsigned int length = 0;
-    if (HMAC(EVP_sha256(), PyBytes_AS_STRING(key.ptr()), static_cast<int>(key_size),
-             data.data(), data.size(), derived.digest.data(), &length) == nullptr ||
-        length != kDigestBytes) {
-        throw std::runtime_error("OpenSSL could not derive the input basis");
-    }
+    detail::hmac_sha256(reinterpret_cast<const unsigned char*>(PyBytes_AS_STRING(key.ptr())),
+                        static_cast<std::size_t>(key_size), data.data(), data.size(), derived.digest);
     for (std::size_t i = 0; i < derived.words.size(); ++i) {
         std::uint32_t word = 0;
         for (std::size_t j = 0; j < sizeof(word); ++j) {
@@ -147,11 +143,6 @@ std::uint64_t uniform_below(std::mt19937_64& rng, std::uint64_t limit) {
     }
 }
 
-struct Rotation {
-    double cosine;
-    double sine;
-};
-
 class InputBasis {
 public:
     InputBasis(std::size_t width, const py::object& key, const py::object& digest,
@@ -176,6 +167,7 @@ public:
     }
 
     std::size_t width() const noexcept { return width_; }
+    NativeInputBasisView view() const noexcept { return {permutation_, rotations_}; }
 
     py::array_t<float> apply(const py::array& x) const {
         if (!x.dtype().is(py::dtype::of<float>())) {
@@ -234,7 +226,7 @@ private:
 
     std::size_t width_;
     std::vector<std::size_t> permutation_;
-    std::vector<Rotation> rotations_;
+    std::vector<NativeBasisRotation> rotations_;
 };
 
 py::array_t<float> apply_input_basis(const py::array& x, const py::object& key,
@@ -247,6 +239,10 @@ py::array_t<float> apply_input_basis(const py::array& x, const py::object& key,
 }
 
 } // namespace
+
+NativeInputBasisView input_basis_view(py::handle basis) {
+    return basis.cast<const InputBasis&>().view();
+}
 
 void bind_basis(py::module_& module) {
     py::class_<InputBasis>(module, "InputBasis",
