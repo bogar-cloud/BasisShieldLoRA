@@ -23,6 +23,13 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["src", "src.*", "experiments.v2_hash_chain", "experiments.v2_hash_chain.*"]
+include = [
+    "src",
+    "src.*",
+    "experiments.v2_hash_chain",
+    "experiments.v2_hash_chain.*",
+    "shieldtorch",
+    "shieldtorch.*",
+]
 exclude = ["*.__pycache__", "*.__pycache__.*"]
 namespaces = true
