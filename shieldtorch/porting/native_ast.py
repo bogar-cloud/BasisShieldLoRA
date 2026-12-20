@@ -1,8 +1,9 @@
-"""Static source rewrite for the explicit CPU FP32 native model profile.
+"""Static source rewrite for explicit, local native model profiles.
 
 This is not a general PyTorch or Hugging Face compiler. In supported source,
-the loader receives the initializer's verified bundle, and layer constructors
-receive FP32 NumPy weight arrays rather than PyTorch dimensions. Python source
+the loader receives the initializer's verified bundle and can select a native
+CPU or CUDA device by literal name. Standalone layer constructors receive FP32
+NumPy weight arrays rather than PyTorch dimensions. Python source
 must be trusted: neither converting it nor checking imports is sandboxing.
 """
 
@@ -10,12 +11,16 @@ from __future__ import annotations
 
 import ast
 import copy
+import re
 
 from .imports import PortingError
 
 __all__ = ["rewrite_native_imports"]
 
 _LAYERS = frozenset({"Linear", "RMSNorm"})
+_CAUSAL_LOADERS = frozenset({"AutoModelForCausalLM", "Qwen2ForCausalLM"})
+_CUDA_DEVICE = re.compile(r"cuda:(0|[1-9][0-9]{0,9})")
+_MAX_CUDA_INDEX = (1 << 31) - 1
 _RUNTIME = "shieldtorch.native_runtime"
 _MODEL = "shieldtorch.native_model"
 
@@ -91,7 +96,7 @@ class _NativeProfile(ast.NodeTransformer):
             for alias in node.names:
                 self._bind(alias, alias.asname or alias.name, alias.name)
             return ast.copy_location(ast.ImportFrom(module=_RUNTIME, names=node.names, level=0), node)
-        if module == "transformers" and all(alias.name == "AutoModelForCausalLM" for alias in node.names):
+        if module == "transformers" and all(alias.name in _CAUSAL_LOADERS for alias in node.names):
             for alias in node.names:
                 name = alias.asname or alias.name
                 self._bind(alias, name, "causal")
@@ -222,8 +227,18 @@ class _NativeProfile(ast.NodeTransformer):
                 and isinstance(node.args[0], ast.Name) and node.args[0].id == positional[0].arg):
             raise _error(node, "native from_pretrained requires the initializer's verified bundle argument, not a Hub ID or filesystem path")
         keywords = [item.arg for item in node.keywords]
-        if len(set(keywords)) != len(keywords) or any(name not in {"config", "key"} for name in keywords):
-            raise _error(node, "native from_pretrained supports only config and key keyword arguments")
+        if len(set(keywords)) != len(keywords) or any(name not in {"config", "key", "device"} for name in keywords):
+            raise _error(node, "native from_pretrained supports config and key, plus the native device keyword")
+        for item in node.keywords:
+            if item.arg == "device":
+                value = item.value.value if isinstance(item.value, ast.Constant) else None
+                if isinstance(value, str):
+                    if value in {"cpu", "cuda"}:
+                        continue
+                    match = _CUDA_DEVICE.fullmatch(value)
+                    if match is not None and int(match[1]) <= _MAX_CUDA_INDEX:
+                        continue
+                raise _error(item, "native device must be a literal 'cpu', 'cuda', or 'cuda:N' with a valid index")
 
 
 def rewrite_native_imports(tree: ast.Module, *, init_name: str = "build_model") -> ast.Module:

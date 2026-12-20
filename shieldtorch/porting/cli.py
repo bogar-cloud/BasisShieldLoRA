@@ -98,7 +98,7 @@ def convert_source(
     symlink components. Paths are interpreted relative to the caller's current
     working directory. Callers control and keep the staging directory stable
     while conversion is running. ``native=True`` selects the explicit
-    CPU FP32 NumPy profile instead of the legacy PyTorch façade.
+    local native model profiles instead of the legacy PyTorch façade.
     """
     src = _absolute_path(source)
     root = _absolute_path(bundle_root)
@@ -138,7 +138,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--manifest", required=True, type=Path, help="new .json path under --bundle-root")
     parser.add_argument("--init-name", default="build_model", help="explicit synchronous model initializer")
     parser.add_argument("--prompt-name", default="handle_prompt", help="explicit synchronous prompt handler")
-    parser.add_argument("--native", action="store_true", help="use the explicit CPU FP32 native model profile; no PyTorch fallback")
+    parser.add_argument(
+        "--native", action="store_true",
+        help="use supported local native models (Qwen2 CPU/CUDA or legacy CPU); no PyTorch fallback",
+    )
     args = parser.parse_args(argv)
     try:
         convert_source(

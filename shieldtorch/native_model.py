@@ -1,10 +1,9 @@
 """A bounded, Torch-free CPU FP32 causal graph over a verified tensor arena.
 
-The supported profile is a token lookup followed by native Linear/RMSNorm
-layers and a vocabulary projection. At each position it predicts the next
-token from the current token's embedding; it does not implement attention,
-tokenization, a Qwen graph, or an arbitrary Hugging Face model. The familiar
-entry-point names describe this local profile, not a Hub or Torch fallback.
+The linear profile is a token lookup followed by native Linear/RMSNorm
+layers and a vocabulary projection. The same verified entry point also
+dispatches the explicit local Qwen2 graph profile. Neither profile loads
+arbitrary Hugging Face models, tokenizes text or falls back to Torch.
 """
 
 from __future__ import annotations
@@ -14,12 +13,15 @@ import hmac
 import json
 import math
 from dataclasses import dataclass
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import numpy as np
 
 from .bundle import VerifiedBundle
 from .native_runtime import Linear, NativeRuntime, RMSNorm
+
+if TYPE_CHECKING:
+    from .qwen2_engine import Qwen2CausalLM
 
 __all__ = ["NativeCausalLM", "NativeCausalLMOutput", "NativeModelConfigError"]
 
@@ -97,7 +99,9 @@ def _eps(value: object) -> float:
     return float(value)
 
 
-def _parse_config(data: bytes) -> _Config:
+def _parse_config_object(data: bytes) -> dict:
+    if type(data) is not bytes or not 0 < len(data) <= _MAX_CONFIG_BYTES:
+        raise NativeModelConfigError("native model config is outside the encoded byte limit")
     try:
         doc = json.loads(
             data.decode("utf-8"), object_pairs_hook=_unique_pairs, parse_constant=_reject_constant
@@ -108,6 +112,10 @@ def _parse_config(data: bytes) -> _Config:
         raise NativeModelConfigError("invalid native model config JSON") from exc
     if type(doc) is not dict:
         raise NativeModelConfigError("native model config must be a JSON object")
+    return doc
+
+
+def _parse_linear_config(doc: dict) -> _Config:
     if type(doc.get("architecture")) is not str or doc["architecture"] != _PROFILE:
         raise NativeModelConfigError(
             f"unsupported architecture; expected {_PROFILE!r}, not a Hub identifier or HF config"
@@ -142,7 +150,7 @@ def _parse_config(data: bytes) -> _Config:
     return _Config(index, _slot(doc["embedding_slot"], "embedding_slot"), tuple(result))
 
 
-def _verified_config(bundle: VerifiedBundle, member: str) -> _Config:
+def _verified_config_bytes(bundle: VerifiedBundle, member: str) -> bytes:
     if type(member) is not str or not member.endswith(".json"):
         raise TypeError("config must be a verified JSON member path")
     path = bundle.path(member)
@@ -155,7 +163,7 @@ def _verified_config(bundle: VerifiedBundle, member: str) -> _Config:
         hashlib.sha256(data).hexdigest(), entry.sha256
     ):
         raise NativeModelConfigError("native model config does not match the verified bundle member")
-    return _parse_config(data)
+    return data
 
 
 class NativeCausalLM:
@@ -195,12 +203,20 @@ class NativeCausalLM:
 
     @classmethod
     def from_pretrained(
-        cls, bundle: VerifiedBundle, *, config: str = "native_config.json", key: bytes | None = None,
-    ) -> NativeCausalLM:
-        """Bind an operator-verified local profile. No download or HF loader."""
+        cls, bundle: VerifiedBundle, *, config: str = "native_config.json",
+        key: bytes | None = None, device: str = "cpu",
+    ) -> NativeCausalLM | Qwen2CausalLM:
+        """Bind the exact operator-verified local profile. No download or HF loader."""
         if not isinstance(bundle, VerifiedBundle):
             raise TypeError("native from_pretrained requires a VerifiedBundle, not a model name or path")
-        spec = _verified_config(bundle, config)
+        document = _parse_config_object(_verified_config_bytes(bundle, config))
+        from .qwen2_config import QWEN2_PROFILE, load_qwen2
+
+        if document.get("architecture") == QWEN2_PROFILE:
+            return load_qwen2(bundle, document, key=key, device=device)
+        spec = _parse_linear_config(document)
+        if type(device) is not str or device != "cpu":
+            raise NativeModelConfigError("the native linear profile supports device='cpu' only")
         runtime = NativeRuntime.from_bundle(bundle, spec.arena_manifest, key=key)
         return cls(runtime, embedding_slot=spec.embedding_slot, layers=spec.layers)
 

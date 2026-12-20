@@ -1,12 +1,14 @@
-# ShieldTorch native CPU prototype
+# ShieldTorch native inference
 
 The Linux C++20 extension `shieldtorch._core` uses pybind11 and OpenSSL
 libcrypto. It provides streaming bundle size and SHA-256 verification,
 structural role checks, a host `TokenStepContext`, a flat tensor arena,
-and FP32 `fused_shield_linear` and `fused_shield_rmsnorm` kernels. The
-explicit native inference profile uses NumPy buffers and does not import
-or fall back to PyTorch or Transformers. The older compatibility facade
-and its converter mode remain separate.
+and native Linear and RMSNorm operators. The legacy linear graph runs on
+CPU. The Qwen2 graph adds FP16 weight storage, causal attention with a
+KV cache, and optional CUDA for Linear and RMSNorm. Both graphs use NumPy
+buffers without importing or falling back to PyTorch or Transformers.
+The older PyTorch compatibility facade and its converter mode remain
+separate.
 
 ## Install and verify on Linux
 
@@ -56,12 +58,10 @@ work=$(mktemp -d)
 git archive HEAD | tar -x -C "$work"
 (
   cd "$work"
-  SHIELDTORCH_SANITIZE=1 python setup.py build_ext --inplace
+  SHIELDTORCH_CUDA=0 SHIELDTORCH_SANITIZE=1 python setup.py build_ext --inplace
   LD_PRELOAD="$(gcc -print-file-name=libasan.so):$(g++ -print-file-name=libstdc++.so)" \
     ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
-    SHIELDTORCH_REQUIRE_NATIVE=1 python -m pytest -q \
-    tests/test_shieldtorch_native_core.py tests/test_shieldtorch_native_steps.py \
-    tests/test_shieldtorch_native_basis.py
+    SHIELDTORCH_REQUIRE_NATIVE=1 python -m pytest -q tests/test_shieldtorch*.py
 )
 ```
 
@@ -71,12 +71,12 @@ an unsanitized Python. Do not mix the Release and sanitizer build trees.
 ## Pack weights and verify the bundle
 
 Install the `[pack]` extra for Safetensors. The reproducible CPU profile
-accepts dense FP16/FP32 Safetensors, and an operator-trusted tensor-only
+accepts dense BF16/FP16/FP32 Safetensors, and an operator-trusted tensor-only
 PyTorch `.bin` with the explicit `--trusted-bin` flag. The latter needs
-PyTorch **only in the offline packer** and uses `weights_only=True`.
-The arena format is always little-endian FP32. Source tensor names are
-sorted for slot assignment, but names are not stored in the arena or its
-index.
+PyTorch **only in the offline packer** and uses `weights_only=True`. Arena
+elements are little-endian FP32 by default, or FP16 with `--dtype float16`.
+Source tensor names are sorted for slot assignment, but names are not
+stored in the arena or its index.
 
 ```bash
 python scripts/pack_weights.py weights.safetensors \
@@ -93,8 +93,9 @@ same directory; it does not overwrite existing outputs.
 For explicitly selected linear weights, the optional
 `--linear TENSOR --basis-key-file FILE --basis-source-sha256 HEX` profile
 uses the same channel permutation and orthogonal basis on the incoming
-activations and packed weights to preserve the linear result within FP32
-tolerance. The key is operator-provided raw bytes (32–4096) in a private
+activations and packed weights to preserve the linear result within the
+tolerance of the chosen storage dtype. FP16 storage rounds weights.
+The key is operator-provided raw bytes (32–4096) in a private
 file. The digest is the **trusted pre-pack source manifest** digest, not
 the digest of the resulting arena. Keys are not serialized into the
 arena/index. The format and change of basis are **not encryption**.
@@ -114,8 +115,9 @@ guarantee protection from semantic prompt injection.
 `build_model(bundle)` and `handle_prompt(context, ...)` hooks. It rewrites
 the supported local HF-style constructor to `NativeCausalLM` and selected
 `nn.Linear` / `nn.RMSNorm` names to the native NumPy-weight constructors.
-The model's `.generate()` then dispatches to the native CPU profile, not
-Transformer code. Conversion does not execute the source or the output.
+The model's `.generate()` dispatches to the native implementation for
+the verified graph, not Transformer code. Conversion does not execute
+the source or the output.
 Importing the generated file later runs ordinary Python; it is not a
 sandbox. Unsupported imports, constructor shapes and architectures are
 rejected instead of silently falling back to PyTorch.
@@ -193,8 +195,160 @@ print("native CPU verified generation passed", output.tolist())
 PY
 ```
 
-The supported graph is an explicit embedding, Linear/RMSNorm stack, and
-greedy token-ID generator. It is not a general HF/PyTorch graph compiler,
-does not implement Qwen attention or caching, and has no CUDA kernels.
-See [SHIELDTORCH.md](SHIELDTORCH.md#gtx-1660-ti-follow-up-smoke) for a
-separate CUDA smoke of the older ordinary PyTorch facade.
+This example uses `shieldtorch-linear-causal-v1`, the CPU-only graph for
+explicit embedding, Linear/RMSNorm and greedy token-ID generation. It is
+not a general HF/PyTorch graph compiler. See
+[SHIELDTORCH.md](SHIELDTORCH.md#gtx-1660-ti-follow-up-smoke) for a
+separate CUDA smoke of the older PyTorch facade.
+
+## Qwen2.5-1.5B FP16 on a GTX 1660 Ti (Linux)
+
+These commands use an existing local **Qwen2.5-1.5B-Instruct** Safetensors
+snapshot. The packer and runtime never download a model. The setup commands
+below install Python dependencies into an isolated environment, not into
+the system. Set `CUDA_HOME` to your toolkit directory; `/opt/cuda` is the
+path on the GTX 1660 Ti development workstation. The card targets `sm_75`.
+You need the CUDA toolkit (nvcc, CUDA Runtime and cuBLAS), a compatible
+NVIDIA driver, and the Linux build tools listed above.
+
+Run from the root of your checkout:
+
+```bash
+python3 -m venv .venv-qwen2
+source .venv-qwen2/bin/activate
+python -m pip install setuptools wheel 'pybind11>=2.13.6,<4' \
+  'numpy>=1.26' 'safetensors>=0.6.2' 'ml-dtypes>=0.5.3'
+
+export CUDA_HOME=/opt/cuda
+"$CUDA_HOME/bin/nvcc" --version
+nvidia-smi --query-gpu=name,memory.total --format=csv
+SHIELDTORCH_CUDA=1 SHIELDTORCH_CUDA_ARCH=75 \
+  python setup.py build_ext --inplace --force
+
+python - <<'PY'
+import sys
+from shieldtorch import _core
+
+if not hasattr(_core, "cuda_available") or not _core.cuda_available(0):
+    raise SystemExit("Native CUDA device 0 is not available")
+assert "torch" not in sys.modules and "transformers" not in sys.modules
+print("Native CUDA device 0 is available")
+PY
+```
+
+If the model is already cached, these commands locate and pack the local
+snapshot. For another trusted local copy, set `SOURCE_SNAPSHOT` directly
+to the directory containing `config.json` and the Safetensors file(s).
+The bundle destination must not exist, and needs space for a second copy
+of the weights. BF16 Safetensors sources are converted to FP16 offline
+without PyTorch; `ml-dtypes` supports reading the source dtype.
+
+```bash
+HF_CACHE="${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}"
+QWEN_CACHE="$HF_CACHE/models--Qwen--Qwen2.5-1.5B-Instruct"
+SOURCE_SNAPSHOT="$QWEN_CACHE/snapshots/$(cat "$QWEN_CACHE/refs/main")"
+test -r "$SOURCE_SNAPSHOT/config.json" || { echo "Missing local Qwen2 snapshot" >&2; exit 1; }
+WORK_DIR=$(mktemp -d)
+BUNDLE_DIR="$WORK_DIR/qwen2-fp16"
+python scripts/pack_qwen2.py "$SOURCE_SNAPSHOT" --output "$BUNDLE_DIR" --dtype float16
+
+# Use this copy because it came from the local packing operation just above.
+TRUSTED_MANIFEST="$WORK_DIR/trusted-qwen2-manifest.json"
+cp "$BUNDLE_DIR/bundle_manifest.json" "$TRUSTED_MANIFEST"
+python -m shieldtorch.run_qwen2 "$BUNDLE_DIR" --trusted-manifest "$TRUSTED_MANIFEST" \
+  --device cuda:0 --input-ids '[151644,872,198,9707,151645,198,151644,77091,198]' \
+  --max-new-tokens 8
+```
+
+The four output files are `weights.shield`, `arena.json`,
+`native_config.json` and `bundle_manifest.json`. The CLI prints both the
+complete sequence (`token_ids`) and just the generated IDs (`new_token_ids`).
+It checks the bundle against the explicitly supplied manifest before
+loading the model. In deployment, provision the manifest separately
+through a trusted channel or use the signed-manifest API above. Never
+infer trust in an independently supplied bundle from a neighboring JSON
+file. The CLI works on integer IDs, so it does not parse or enforce text
+role boundaries.
+
+For a CPU-only build, omit `CUDA_HOME` and use
+`SHIELDTORCH_CUDA=0 python setup.py build_ext --inplace --force`, then
+pass `--device cpu`. A request for CUDA with a CPU build or an unavailable
+device fails clearly rather than running silently on the CPU. When
+installing a wheel for native inference without PyTorch, use `--no-deps`
+as shown above, install the needed NumPy and offline packing dependencies
+explicitly, and run from outside the source checkout. The installed
+packer is also available as `python -m shieldtorch.pack_qwen2`.
+
+### Text prompt with the local tokenizer
+
+For this specific Instruct snapshot, use `tokenizers` (not Transformers)
+to read its trusted, local `tokenizer.json`. Validate the separate text
+fields before adding the application-controlled chat markers. This uses
+the same bundle and manifest as the token-ID smoke:
+
+```bash
+python -m pip install tokenizers
+python - "$SOURCE_SNAPSHOT" "$BUNDLE_DIR" "$TRUSTED_MANIFEST" <<'PY'
+import sys
+from pathlib import Path
+import numpy as np
+from tokenizers import Tokenizer
+from shieldtorch.bundle import BundleGate
+from shieldtorch.manifest import BundleManifest
+from shieldtorch.native_model import NativeCausalLM
+from shieldtorch.neurosymbolic import RoleBoundaryGuard
+
+snapshot, root, trusted_path = map(Path, sys.argv[1:])
+manifest = BundleManifest.from_bytes(trusted_path.read_bytes())
+gate = BundleGate(root, manifest)
+model = gate.initialize(lambda verified: NativeCausalLM.from_pretrained(verified, device="cuda:0"))
+ctx = RoleBoundaryGuard.validate("Reply briefly.", "What is 17 times 19?")
+prompt = (
+    f"<|im_start|>system\n{ctx.system_text}<|im_end|>\n"
+    f"<|im_start|>user\n{ctx.user_text}<|im_end|>\n"
+    "<|im_start|>assistant\n"
+)
+tokenizer = Tokenizer.from_file(str(snapshot / "tokenizer.json"))
+ids = np.array([tokenizer.encode(prompt, add_special_tokens=False).ids], dtype=np.int64)
+out = model.generate(ids, max_new_tokens=8, do_sample=False)
+assert gate.ready and "torch" not in sys.modules and "transformers" not in sys.modules
+print(tokenizer.decode(out[0, ids.shape[1]:].tolist(), skip_special_tokens=True))
+PY
+```
+
+The tokenizer file is read separately from the packed arena and must be
+trusted as part of the original snapshot. The guard checks text structure;
+it does not authenticate the supplied system text or assess user intent.
+
+### Qwen2 native profile and limits
+
+`shieldtorch-qwen2-causal-v1` runs batch size one with full causal GQA,
+unscaled RoPE, SwiGLU, and per-layer FP32 KV caches. It uses prefill plus
+cached greedy decoding. Output includes the prompt IDs and may end before
+the requested limit if it emits a configured EOS token. Sampling,
+sliding-window attention, scaled RoPE, quantized inputs, and arbitrary
+Hugging Face architectures are not supported. FP16 describes weight
+storage, not end-to-end FP16 computation or bit-for-bit parity with a
+different runtime.
+
+On `cuda:0`, the Linear and RMSNorm parameters stay resident on the GPU
+and math accumulates in FP32. Activations cross the CPU/GPU boundary for
+those operators. The embedding lookup, RoPE, attention, the elementwise
+parts of SwiGLU, and KV cache stay on the host. This hybrid path is not a
+fully GPU-resident generation engine. Start with a short prompt and output;
+GPU headroom and host memory for activations and KV cache still matter.
+
+The native converter also accepts an explicit `Qwen2ForCausalLM` or
+`AutoModelForCausalLM` import with
+`from_pretrained(bundle, config="native_config.json", device="cuda:0")`
+inside `build_model(bundle)`. Use the same `handle_prompt(context, ...)`
+hook and guarded initialization shown for the CPU graph. Stage the three
+Qwen2 model files (`weights.shield`, `arena.json`, `native_config.json`)
+and the trusted runtime files in the conversion root. Generate a new
+manifest that covers the rewritten module and do not stage the previous
+`bundle_manifest.json` as a model input. The converter does not pack
+weights or execute arbitrary Hugging Face model code.
+
+The native CUDA Linear/RMSNorm smoke was checked on a GTX 1660 Ti with
+CUDA 13.4.92. The previous PyTorch benchmark is not a measurement of this
+native Qwen2 path.

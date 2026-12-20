@@ -1,8 +1,10 @@
 """Trusted, external metadata for the headerless native ``.shield`` arena.
 
 The manifest is configuration, not a signature. Obtain it from an operator
-or from a verified enclosing bundle. Arena content is a little-endian FP32
-buffer; names and keys are not stored in it or in this manifest. The source
+or from a verified enclosing bundle. Arena content is a tightly packed
+little-endian FP16/FP32 buffer; names and keys are not stored in it or in
+this manifest. Schema v1's existing FP32 records remain valid; records
+with dtype float16 require a reader with FP16 support. The source
 manifest digest, when present, refers to the verified pre-pack inventory,
 never to an arena produced using that digest. The file digest here identifies
 only the final arena bytes.
@@ -25,7 +27,8 @@ MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_TENSORS = 16384
 MAX_RANK = 32
 _MAX_ARENA_BYTES = 16 << 30
-_FLOAT32_BYTES = 4
+_DTYPE_BYTES = {"float16": 2, "float32": 4}
+_BYTE_ALIGNMENT = 2
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _FIELDS = frozenset({"schema_version", "arena_file", "exact_byte_size", "sha256", "basis_source_sha256", "tensors"})
 _NATIVE_FIELDS = frozenset({"slot", "offset", "exact_byte_size", "shape"})
@@ -85,16 +88,19 @@ class ArenaTensor:
     def __post_init__(self) -> None:
         _integer("slot", self.slot, maximum=MAX_TENSORS - 1)
         _integer("offset", self.offset)
-        _integer("tensor exact_byte_size", self.exact_byte_size, minimum=_FLOAT32_BYTES)
-        if self.offset % _FLOAT32_BYTES:
-            raise ArenaManifestError("tensor offsets must be aligned for FP32")
+        if type(self.dtype) is not str or self.dtype not in _DTYPE_BYTES:
+            raise ArenaManifestError("only float16 or float32 arena tensors are supported")
+        item_size = _DTYPE_BYTES[self.dtype]
+        _integer("tensor exact_byte_size", self.exact_byte_size, minimum=item_size)
+        if self.offset % _BYTE_ALIGNMENT:
+            raise ArenaManifestError("tensor offsets must be multiples of two")
         if type(self.shape) not in (tuple, list) or len(self.shape) > MAX_RANK:
             raise ArenaManifestError(f"tensor shape must have rank between 0 and {MAX_RANK}")
         shape = tuple(self.shape)
         for axis in shape:
-            _integer("tensor dimension", axis, minimum=1, maximum=_MAX_ARENA_BYTES // _FLOAT32_BYTES)
+            _integer("tensor dimension", axis, minimum=1, maximum=_MAX_ARENA_BYTES // item_size)
         # Short-circuit the size calculation when metadata exceeds the byte limit.
-        observed_size = _FLOAT32_BYTES
+        observed_size = item_size
         for axis in shape:
             if axis > _MAX_ARENA_BYTES // observed_size:
                 raise ArenaManifestError("tensor shape exceeds the arena byte limit")
@@ -103,8 +109,6 @@ class ArenaTensor:
             raise ArenaManifestError("tensor shape does not match exact_byte_size")
         if self.exact_byte_size > _MAX_ARENA_BYTES - self.offset:
             raise ArenaManifestError("tensor range exceeds the arena byte limit")
-        if type(self.dtype) is not str or self.dtype != "float32":
-            raise ArenaManifestError("only float32 arena tensors are supported")
         if type(self.basis) is not str or self.basis not in {"none", "cayley-v1"}:
             raise ArenaManifestError("unsupported tensor basis")
         if self.basis == "cayley-v1" and len(shape) != 2:
@@ -136,7 +140,7 @@ class ArenaManifest:
         if type(self.schema_version) is not int or self.schema_version != SCHEMA_VERSION:
             raise ArenaManifestError("unsupported arena schema_version")
         _filename(self.arena_file)
-        _integer("arena exact_byte_size", self.exact_byte_size, minimum=_FLOAT32_BYTES)
+        _integer("arena exact_byte_size", self.exact_byte_size, minimum=_BYTE_ALIGNMENT)
         _digest("sha256", self.sha256)
         if type(self.tensors) not in (tuple, list) or not 0 < len(self.tensors) <= MAX_TENSORS:
             raise ArenaManifestError("tensor table is empty or too large")

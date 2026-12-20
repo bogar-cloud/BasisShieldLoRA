@@ -9,10 +9,16 @@ void bind_roles(py::module_&);
 void bind_operators(py::module_&);
 void bind_arena(py::module_&);
 void bind_basis(py::module_&);
+void bind_qwen_rope(py::module_&);
+void bind_qwen_cache(py::module_&);
+void bind_qwen_attention(py::module_&);
+void bind_qwen_swiglu(py::module_&);
+void bind_qwen_decode(py::module_&);
+void bind_cuda(py::module_&);
 }  // namespace shieldtorch
 
 PYBIND11_MODULE(_core, module) {
-    module.doc() = "ShieldTorch native CPU operations and runtime primitives.";
+    module.doc() = "ShieldTorch native operations and runtime primitives, with optional CUDA.";
 #ifdef SHIELDTORCH_SANITIZED
     module.attr("build_profile") = "asan-ubsan";
 #else
@@ -35,5 +41,27 @@ PYBIND11_MODULE(_core, module) {
 #endif
 #ifdef SHIELDTORCH_BIND_BASIS
     shieldtorch::bind_basis(module);
+#endif
+#ifdef SHIELDTORCH_BIND_QWEN_ROPE
+    shieldtorch::bind_qwen_rope(module);
+#endif
+#ifdef SHIELDTORCH_BIND_QWEN_CACHE
+    shieldtorch::bind_qwen_cache(module);
+#endif
+#ifdef SHIELDTORCH_BIND_QWEN_ATTENTION
+    shieldtorch::bind_qwen_attention(module);
+#endif
+#ifdef SHIELDTORCH_BIND_QWEN_SWIGLU
+    shieldtorch::bind_qwen_swiglu(module);
+#endif
+#ifdef SHIELDTORCH_BIND_QWEN_DECODE
+    shieldtorch::bind_qwen_decode(module);
+#endif
+#ifdef SHIELDTORCH_BIND_CUDA
+    module.attr("cuda_compiled") = true;
+    shieldtorch::bind_cuda(module);
+#else
+    module.attr("cuda_compiled") = false;
+    module.def("cuda_available", [](int) { return false; }, py::arg("device") = 0);
 #endif
 }
