@@ -56,14 +56,71 @@ a { color: inherit; }
 .icon { width: 18px; height: 18px; flex: 0 0 auto; display: inline-block; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
 .page-width { width: min(100% - 64px, 1360px); margin-inline: auto; }
 
-.masthead { min-height: 68px; border-bottom: 1px solid var(--line); background: #0d0d10; }
-.masthead-inner { min-height: 68px; display: flex; justify-content: space-between; align-items: center; gap: 16px; }
-.brand { display: flex; align-items: center; gap: 11px; }
-.brand-mark { width: 39px; height: 39px; color: var(--green); background: #14201b; border-radius: 9px; }
-.brand-text { display: grid; line-height: 1.25; gap: 2px; white-space: nowrap; }
-.brand-text strong { font-size: 15px; font-weight: 720; letter-spacing: -.025em; }
-.brand-text span { color: var(--muted); font-size: 12px; }
-.header-actions { display: flex; align-items: center; gap: 9px; }
+/* The matte instrument rail is intentionally distinct from the dark workspace. */
+.masthead {
+  --rail-paper: #e9e5d9;
+  --rail-ink: #232822;
+  --rail-muted: #545950;
+  --rail-rule: #c1beb0;
+  color-scheme: light;
+  color: var(--rail-ink);
+  background: var(--rail-paper);
+  border-top: 3px solid #222820;
+  border-bottom: 1px solid #a7a597;
+}
+.masthead-inner {
+  min-height: 65px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content max-content;
+  align-items: stretch;
+}
+.console-brand {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  min-width: 0;
+  gap: 12px;
+  padding: 8px 18px 8px 0;
+}
+.console-mark { display: block; width: 36px; height: 36px; flex: 0 0 36px; }
+.console-wordmark {
+  font-size: 19px;
+  line-height: 1.05;
+  font-weight: 780;
+  letter-spacing: -.055em;
+  white-space: nowrap;
+}
+.console-subtitle {
+  margin-left: 2px;
+  padding-left: 13px;
+  border-left: 1px solid var(--rail-rule);
+  color: var(--rail-muted);
+  font-size: 12px;
+  line-height: 1.2;
+}
+.console-readouts { display: grid; grid-template-columns: repeat(2, minmax(83px, max-content)); }
+.console-readout {
+  display: grid;
+  align-content: center;
+  gap: 2px;
+  min-width: 0;
+  padding: 7px clamp(13px, 1.75vw, 25px);
+  border-left: 1px solid var(--rail-rule);
+}
+.console-readout dt { color: var(--rail-muted); font: 10px/1.35 var(--mono); white-space: nowrap; }
+.console-readout dd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.25;
+  font-weight: 690;
+  white-space: nowrap;
+}
+.console-lamp { width: 6px; height: 6px; flex: 0 0 6px; background: #865302; }
+.console-feed:has([data-state="live"]) .console-lamp { background: #16704c; }
+.console-feed:has([data-state="offline"]) .console-lamp { background: #9c442e; }
+.masthead :focus-visible { outline-color: #216346; }
 
 .button {
   appearance: none; color: var(--text); padding: 0 13px; min-height: 44px; border-radius: var(--r-field);
@@ -71,6 +128,20 @@ a { color: inherit; }
   font-size: 13px; font-weight: 630; border: 1px solid transparent; text-decoration: none;
   transition: background-color var(--ease), border-color var(--ease), color var(--ease);
 }
+.console-check.button {
+  align-self: center;
+  justify-self: end;
+  min-height: 44px;
+  margin-left: 18px;
+  padding-inline: 13px;
+  border-radius: 2px;
+  border-color: var(--rail-ink);
+  background: var(--rail-ink);
+  color: var(--rail-paper);
+  letter-spacing: -.01em;
+}
+.console-check.button:not(:disabled):hover { background: #404b3c; border-color: #404b3c; }
+
 .button-outline { background: #17171c; border-color: var(--line-strong); }
 .button-outline:not(:disabled):hover { background: #24242c; border-color: #50515d; }
 .button-primary { color: #092119; background: var(--green); border-color: var(--green); }
@@ -83,10 +154,8 @@ a { color: inherit; }
   padding: 4px 8px; min-height: 27px; border-radius: 6px; border: 1px solid var(--line);
   background: #17171c; color: var(--muted); font-size: 12px; white-space: nowrap;
 }
-.connection-chip { background: transparent; }
-.connection-chip:has([data-state="live"]), .status-chip.is-live, .status-chip[data-state="live"] { color: var(--green); border-color: #264333; }
+.status-chip.is-live, .status-chip[data-state="live"] { color: var(--green); border-color: #264333; }
 .signal-dot { display: inline-block; vertical-align: middle; width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px #65e6af36; }
-.connection-chip:has([data-state="connecting"]) .signal-dot, .connection-chip:has([data-state="offline"]) .signal-dot { background: var(--amber); box-shadow: none; }
 
 .workspace { padding: 28px 0 0; }
 .overview { display: flex; justify-content: space-between; align-items: center; gap: 24px; padding: 0 0 23px; }
@@ -296,9 +365,18 @@ mark { background: #7d3546; color: #fff3f6; border-radius: 2px; padding: 0 2px; 
 }
 @media (max-width: 590px) {
   .page-width { width: calc(100% - 24px); }
-  .masthead-inner { flex-wrap: wrap; gap: 9px; padding-block: 10px; }
-  .header-actions { gap: 6px; flex-wrap: wrap; }
-  .device-chip { display: none; }
+  .masthead-inner { grid-template-columns: minmax(0, 1fr) max-content; }
+  .console-brand { grid-column: 1 / -1; min-height: 54px; padding-right: 0; border-bottom: 1px solid var(--rail-rule); gap: 9px; }
+  .console-mark { width: 30px; height: 30px; flex-basis: 30px; }
+  .console-wordmark { font-size: 17px; }
+  .console-subtitle { padding-left: 9px; }
+  .console-readouts { grid-template-columns: minmax(0,1fr) minmax(0,1fr); min-width: 0; }
+  .console-readout { padding: 8px 7px 8px 9px; }
+  .console-readout:first-child { padding-left: 0; border-left: 0; }
+  .console-readout dd { font-size: 10.5px; gap: 4px; }
+  .console-lamp { width: 5px; height: 5px; flex-basis: 5px; }
+  .console-check.button { margin: 4px 0 4px 7px; padding-inline: 8px; gap: 4px; font-size: 11px; }
+  .console-check.button .icon { width: 13px; height: 13px; }
   .overview { align-items: stretch; flex-direction: column; gap: 13px; padding-bottom: 14px; }
   .integrity-summary { flex: 0 0 auto; }
   .overview p { font-size: 14px; }

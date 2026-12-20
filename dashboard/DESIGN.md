@@ -2,6 +2,8 @@
 
 Design-only references: [UI/UX Pro Max](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill) and [Frontend Design](https://github.com/anthropics/skills/tree/main/skills/frontend-design). We used the former's security-operations dashboard search for the toolbar/table/detail workflow, keyboard support and responsive layout, and the latter for a composition driven by the application's actual job. Neither package is a runtime dependency.
 
+The masthead uses a matte paper-and-ink instrument strip with a custom block mark, ruled readouts and one square action. It intentionally keeps the generic badge row out of the dark work area.
+
 The dominant interaction is investigating one request: compose, select the event, see where the pipeline spent time, and replay if its draft is still available. Avoid a marketing hero, interchangeable metric grids and decorative security theater. The selected request's horizontal four-phase trace is the signature visual. It connects the playground to integrity and hardware beneath it. The security journal is separate from the dialogue, not a second chat history.
 
 ```

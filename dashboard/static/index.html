@@ -13,25 +13,29 @@
   <a class="skip-link" href="#main">Skip to console</a>
   <header class="masthead">
     <div class="page-width masthead-inner">
-      <div class="brand">
-        <svg class="brand-mark" viewBox="0 0 40 40" fill="none" aria-hidden="true">
-          <rect x=".5" y=".5" width="39" height="39" rx="9" stroke="currentColor" />
-          <path d="M20 9 29 13v6c0 5-3.1 8.3-9 12-5.9-3.7-9-7-9-12v-6l9-4Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
-          <path d="m15 19 3 3 6-7m-2 9h3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <div class="console-brand">
+        <svg class="console-mark" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+          <rect width="36" height="36" fill="currentColor"/>
+          <path d="M9 10h10v4h-6v8h6v4H9V10Zm12 0h6v16h-6v-4h2v-8h-2v-4Z" fill="#e9e5d9"/>
+          <path d="M17 16h6v4h-6z" fill="#e9e5d9"/>
         </svg>
-        <div class="brand-text"><strong>BasisShield</strong><span>Command Center</span></div>
+        <span class="console-wordmark">BasisShield</span>
+        <span class="console-subtitle">Command Center</span>
       </div>
-      <div class="header-actions">
-        <span class="status-chip device-chip" id="device-badge">Local runtime</span>
-        <span class="status-chip connection-chip">
-          <span class="signal-dot" aria-hidden="true"></span>
-          <span id="stream-indicator" data-state="connecting" role="status">Connecting</span>
-        </span>
-        <button class="button button-outline" id="self-check" type="button">
-          <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
-          Run Self-Check
-        </button>
-      </div>
+      <dl class="console-readouts" aria-label="Connection status">
+        <div class="console-readout">
+          <dt>Runtime</dt>
+          <dd id="device-badge">Local runtime</dd>
+        </div>
+        <div class="console-readout console-feed">
+          <dt>Event feed</dt>
+          <dd><span class="console-lamp" aria-hidden="true"></span><span id="stream-indicator" data-state="connecting" role="status">Connecting</span></dd>
+        </div>
+      </dl>
+      <button class="button console-check" id="self-check" type="button">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 11a8 8 0 1 1-3.3-5.8M20 4v5h-5m-6 3 2 2 4-4"/></svg>
+        Run Self-Check
+      </button>
     </div>
   </header>
 
