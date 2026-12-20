@@ -11,15 +11,29 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Version-v2%20(Hash--Chain%20%2B%20TAR)-58a6ff?style=for-the-badge" alt="Version" />
   <img src="https://img.shields.io/badge/PyTorch-2.x-ee4c2c?style=for-the-badge&logo=pytorch&logoColor=white" alt="PyTorch" />
-  <img src="https://img.shields.io/badge/VRAM-3.34%20GB%20on%20GTX%201660%20Ti-76b900?style=for-the-badge&logo=nvidia&logoColor=white" alt="VRAM" />
+  <img src="https://img.shields.io/badge/PyTorch%20allocated%20VRAM-3.72%20GiB%20on%20GTX%201660%20Ti-76b900?style=for-the-badge&logo=nvidia&logoColor=white" alt="VRAM" />
   <img src="https://img.shields.io/badge/License-MIT-blue?style=for-the-badge" alt="License" />
 </p>
 
 An R&amp;D prototype for **on-premise / edge LLM IP protection and tamper-resistant alignment**. The base model remains frozen in `fp16` while proprietary knowledge and safety boundaries are encapsulated in a secret-basis low-rank adapter (`BasisShieldLoRA v2`) fused with `ShieldedRMSNorm`, protected by a **weight-bound cascading hash chain** and **active TAR-style training**.
 
-<p align="center">
-  <img src="assets/hero_benchmark.png" alt="BasisShieldLoRA v2 Benchmark Overview" width="100%" />
-</p>
+---
+
+## Full 196 Layers Acceptance
+
+**Hardware and workload:** NVIDIA GeForce GTX 1660 Ti (6 GiB), Qwen2.5-1.5B-Instruct in FP16 on PyTorch/CUDA, with nonzero synthetic LoRA adapters at rank 8. The run covered all 196 target projections: `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, and `down_proj` in each of 28 transformer blocks.
+
+| Metric | Measured result |
+| --- | ---: |
+| Model load from local cache | 10.47 s |
+| Binding and tensor validation for 196 adapters | 21.73 s |
+| Time to first token (TTFT), 51 input tokens | 393 ms |
+| Decode speed after the first token | 4.50 tokens/s |
+| End-to-end generation of 16 tokens | 3.73 s |
+| Peak VRAM, PyTorch allocated / reserved | 3.72 / 3.88 GiB |
+| Peak device-wide VRAM, including system usage | 4.87 / 6.00 GiB |
+
+Generation figures are medians over three runs after one warm-up, without sampling. Repeated runs with the same valid key and seed produced identical logits and generated token IDs. Signed-artifact handling was checked separately with synthetic loader fixtures; the GPU timings do not include signature verification. These results establish functional correctness for this setup, not protection strength or production behavior under load.
 
 ---
 
@@ -34,7 +48,13 @@ An R&amp;D prototype for **on-premise / edge LLM IP protection and tamper-resist
 
 ---
 
-## Headline Results (`Qwen2.5-1.5B-Instruct`, All 28 Layers, `rank=8`, GTX 1660 Ti)
+## Historical R&D Results (`Qwen2.5-1.5B-Instruct`, All 28 Layers, `rank=8`, GTX 1660 Ti)
+
+These are historical measurements, not release acceptance results. Their utility metrics predate the held-out split and token-weighted scorer.
+
+<p align="center">
+  <img src="assets/hero_benchmark.png" alt="BasisShieldLoRA v2 Benchmark Overview" width="100%" />
+</p>
 
 - **Peak CUDA VRAM allocated:** **`3.34 GB`** (`fp16` frozen base + `fp32` LoRA + gradient checkpointing)
 - **Unit Equivalence (`ShieldedRMSNorm` + `BasisShieldLoRAV2`):** `rel_diff = 1.13e-07` (`< 1e-4`), GPU hash stability = `True`
@@ -52,16 +72,12 @@ An R&amp;D prototype for **on-premise / edge LLM IP protection and tamper-resist
 ## Quickstart
 
 ```bash
-# 1. Setup environment
-uv venv .venv
-uv pip install --python .venv/bin/python torch pytest transformers safetensors accelerate matplotlib
-
-# 2. Run v1 unit & extraction tests
-.venv/bin/pytest -v
-
-# 3. Run v2 full benchmark (Hash-Chain + ShieldedRMSNorm + Active TAR on Qwen2.5-1.5B-Instruct)
-.venv/bin/python -m experiments.v2_hash_chain.run_v2_benchmark
+python -m venv .venv
+.venv/bin/python -m pip install -c requirements/constraints-cpu-py312-linux-x86_64.txt '.[v2]'
+.venv/bin/python -m experiments.v2_hash_chain.inference_cli smoke
 ```
+
+This quickstart uses the tested Linux x86-64 / CPython 3.12 profile. The smoke command runs a signed synthetic CPU checkpoint without downloading a model. See [release verification](RELEASE.md) for a clean installed-wheel check, pinned CPU environment, and supported CLI inputs. The experimental benchmark is not the inference entry point.
 
 ---
 
@@ -80,7 +96,7 @@ $$y = x W_{\text{base}} + \big((x P_1) \cdot A'\big) \cdot Q_t Q_t^T \cdot \big(
 <details>
 <summary><strong>Краткое резюме проекта (на русском)</strong></summary>
 
-**BasisShieldLoRA v2 (`LLMSAFETTN`)** — R&amp;D-прототип защиты весов и выравнивания локальных LLM (3.34 GB VRAM на GTX 1660 Ti):
+**BasisShieldLoRA v2 (`LLMSAFETTN`)** — R&amp;D-прототип защиты весов и выравнивания локальных LLM. Исторические результаты:
 - **`ShieldedRMSNorm`:** встраивает обратную перестановку $P_2^T$ в нелинейность `RMSNorm`, закрывая `Oracle Limit` (ошибка Ridge-восстановления на 10 000 токенах: **`2724.28%`**).
 - **Хэш-сцепка весов + пул Кэли $O(r)$:** проверяет слепок `W_base` в `__init__` и по `tensor._version`. При попытке Abliteration базовых весов `Qwen2.5-1.5B-Instruct` модель автоматически разрушается (**`PPL: 1.18 -> 29,297,090.45`**), скорость — **5.5 tok/s**.
 - **Откалиброванный `TARTrainer` (с KL Utility Anchor):** удерживает **`Utility PPL = 1.18`** и сохраняет **100.00%** отказов даже при white-box Abliteration.

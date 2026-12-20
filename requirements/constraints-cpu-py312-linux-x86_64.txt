@@ -1,0 +1,22 @@
+# Observed release-test environment: Linux x86_64, CPython 3.12.16.
+# This is a platform-specific constraints file, not a fully hashed lock file.
+cffi==2.1.1
+cryptography==51.0.1
+filelock==4.7.0
+fsspec==2026.9.0
+iniconfig==2.3.1
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+mpmath==1.3.0
+networkx==3.7
+numpy==2.3.5
+packaging==26.4
+pip==26.3
+pluggy==1.7.0
+pycparser==3.12
+Pygments==2.21.0
+pytest==9.2.0
+setuptools==84.2.1
+sympy==1.14.0
+torch @ https://download.pytorch.org/whl/cpu/torch-2.7.1%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=8f8b3cfc53010a4b4a3c7ecb88c212e9decc4f5eeb6af75c3c803937d2d60947
+typing_extensions==4.16.0
