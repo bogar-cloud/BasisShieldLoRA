@@ -248,9 +248,29 @@ HF_CACHE="${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}"
 QWEN_CACHE="$HF_CACHE/models--Qwen--Qwen2.5-1.5B-Instruct"
 SOURCE_SNAPSHOT="$QWEN_CACHE/snapshots/$(cat "$QWEN_CACHE/refs/main")"
 test -r "$SOURCE_SNAPSHOT/config.json" || { echo "Missing local Qwen2 snapshot" >&2; exit 1; }
-WORK_DIR=$(mktemp -d)
+# Use disk-backed scratch space; the FP16 arena is about 3.1 GB.
+WORK_DIR=$(mktemp -d /var/tmp/shield-qwen2.XXXXXXXX)
 BUNDLE_DIR="$WORK_DIR/qwen2-fp16"
-python scripts/pack_qwen2.py "$SOURCE_SNAPSHOT" --output "$BUNDLE_DIR" --dtype float16
+PACK_SOURCE="$SOURCE_SNAPSHOT"
+# Qwen2.5-1.5B uses a single shard. Some HF caches deduplicate it via
+# a second symlink. Stage only resolved files from this trusted cache
+# as regular files, rather than weakening the packer's path checks.
+if test -L "$SOURCE_SNAPSHOT/model.safetensors"; then
+  CACHE_ROOT=$(realpath -e -- "$HF_CACHE")
+  PACK_SOURCE="$WORK_DIR/qwen2-source"
+  mkdir "$PACK_SOURCE"
+  for name in config.json generation_config.json model.safetensors; do
+    if test "$name" = generation_config.json && ! test -e "$SOURCE_SNAPSHOT/$name"; then
+      continue
+    fi
+    src=$(realpath -e -- "$SOURCE_SNAPSHOT/$name") || exit 1
+    case "$src" in "$CACHE_ROOT/"*) ;; *) echo "File resolves outside the trusted HF cache" >&2; exit 1 ;; esac
+    test -f "$src" || exit 1
+    ln -- "$src" "$PACK_SOURCE/$name" 2>/dev/null ||
+      cp --reflink=auto -- "$src" "$PACK_SOURCE/$name" || exit 1
+  done
+fi
+python scripts/pack_qwen2.py "$PACK_SOURCE" --output "$BUNDLE_DIR" --dtype float16
 
 # Use this copy because it came from the local packing operation just above.
 TRUSTED_MANIFEST="$WORK_DIR/trusted-qwen2-manifest.json"
