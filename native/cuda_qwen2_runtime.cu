@@ -188,6 +188,38 @@ py::dict require_dict(py::handle value, const char* label) {
     return py::reinterpret_borrow<py::dict>(value);
 }
 
+struct Permutation {
+    std::vector<int> forward;
+    std::vector<int> inverse;
+    bool empty() const noexcept { return forward.empty(); }
+};
+
+Permutation get_permutation(py::handle value, int size, const char* label) {
+    if (value.is_none()) return {};
+    if (!py::isinstance<py::array>(value)) {
+        throw py::type_error(std::string(label) + " must be a NumPy ndarray");
+    }
+    const auto array = py::reinterpret_borrow<py::array>(value);
+    if (array.ndim() != 1 || array.shape(0) != size ||
+        !array.dtype().is(py::dtype::of<std::int64_t>()) ||
+        (array.flags() & py::array::c_style) == 0 ||
+        reinterpret_cast<std::uintptr_t>(array.data()) % alignof(std::int64_t) != 0) {
+        throw py::value_error(std::string(label) + " must be aligned, contiguous, native int64 with the expected length");
+    }
+    const auto n = static_cast<std::size_t>(size);
+    const auto* raw = static_cast<const std::int64_t*>(array.data());
+    Permutation result{std::vector<int>(n), std::vector<int>(n, -1)};
+    for (int i = 0; i < size; ++i) {
+        const auto mapped = raw[i];
+        if (mapped < 0 || mapped >= size || result.inverse[mapped] >= 0) {
+            throw py::value_error(std::string(label) + " must be a bijection");
+        }
+        result.forward[i] = static_cast<int>(mapped);
+        result.inverse[mapped] = i;
+    }
+    return result;
+}
+
 struct Tensor {
     explicit Tensor(int device) : data(device) {}
     Allocation data;
@@ -258,7 +290,8 @@ struct Workspace {
     Workspace(int device, int prompt_rows, int token_count, int capacity, int hidden, int kv_width,
               std::size_t layer_count, int intermediate, int vocab, bool last_only, bool has_half,
               bool has_basis)
-        : activation(device), cached(device), token_buffer(device), half_buffer(device) {
+        : activation(device), cached(device), token_buffer(device), half_buffer(device),
+          row_positions(device), key_rows(device), logical_token(device) {
         const auto hidden_n = checked_product(prompt_rows, hidden);
         const auto kv_n = checked_product(prompt_rows, kv_width);
         const auto mlp_n = checked_product(prompt_rows, intermediate);
@@ -300,7 +333,17 @@ struct Workspace {
         }
     }
 
+    void upload_order(const Permutation& order, cudaStream_t stream) {
+        if (order.empty()) return;
+        const auto bytes = checked_product(order.forward.size(), sizeof(int));
+        row_positions.upload(order.forward.data(), bytes, stream, "upload Qwen2 prefill positions");
+        key_rows.upload(order.inverse.data(), bytes, stream, "upload Qwen2 prefill cache map");
+        prefill_rows = static_cast<int>(order.forward.size());
+    }
+
     Allocation activation, cached, token_buffer, half_buffer;
+    Allocation row_positions, key_rows, logical_token;
+    int prefill_rows = 0;
     std::size_t kv_layer_stride;
     float *state, *normalized, *q, *k, *v, *mixed, *update, *gate, *up, *logits, *rotated;
     float *keys, *values;
@@ -309,13 +352,15 @@ struct Workspace {
 
 class CudaQwen2 {
 public:
-    CudaQwen2(const py::dict& config, const py::dict& tensors, int device, const py::dict& bases)
-        : device_(device), inverse_frequency_(device) {
+    CudaQwen2(const py::dict& config, const py::dict& tensors, int device, const py::dict& bases,
+              py::handle vocab_map)
+        : device_(device), inverse_frequency_(device), logical_vocabulary_(device) {
         if (device_ < 0) throw py::value_error("CUDA device index must be nonnegative");
         if (config["architecture"].cast<std::string>() != "shieldtorch-qwen2-causal-v1") {
             throw py::value_error("unsupported Qwen2 CUDA architecture");
         }
         vocab_ = dimension(config, "vocab_size", kMaxVocabulary);
+        vocabulary_ = get_permutation(vocab_map, vocab_, "Qwen2 CUDA vocabulary map");
         hidden_ = dimension(config, "hidden_size", kMaxWidth);
         intermediate_ = dimension(config, "intermediate_size", kMaxWidth);
         heads_ = dimension(config, "num_attention_heads", kMaxHeads);
@@ -353,6 +398,11 @@ public:
         inverse_frequency_.upload(inverse_frequency.data(), inverse_frequency.size() * sizeof(float),
                                   commands_->stream(),
                                   "upload Qwen2 rotary frequencies");
+        if (!vocabulary_.empty()) {
+            logical_vocabulary_.upload(vocabulary_.inverse.data(),
+                                       checked_product(vocabulary_.inverse.size(), sizeof(int)),
+                                       commands_->stream(), "upload Qwen2 logical vocabulary labels");
+        }
 
         embedding_ = &tensor(tensors, slot(config["embedding_slot"]), {vocab_, hidden_});
         norm_ = &tensor(tensors, slot(config["norm_slot"]), {hidden_});
@@ -375,11 +425,14 @@ public:
         }
     }
 
-    py::array_t<float> forward(const py::array& input) {
+    py::array_t<float> forward(const py::array& input, py::handle prefill_order) {
         const auto ids = input_tokens(input);
         const auto rows = static_cast<int>(ids.size());
+        const auto order = get_permutation(prefill_order, rows, "Qwen2 CUDA prefill order");
         const auto count = checked_product(rows, vocab_);
         if (count > kMaxLogits) throw py::value_error("Qwen2 forward would allocate too many logit elements");
+        const auto mapped = physical_prompt(ids, order);
+        const auto* host_input = mapped.empty() ? ids.data() : mapped.data();
         py::array_t<float> output({static_cast<py::ssize_t>(rows), static_cast<py::ssize_t>(vocab_)});
         auto* host_logits = output.mutable_data();
         {
@@ -389,22 +442,26 @@ public:
             Workspace w(device_, rows, rows, rows, hidden_, kv_width_, layers_.size(), intermediate_, vocab_,
                         false, uses_half_, !bases_.empty());
             const auto stream = commands_->stream();
-            check_cuda(cudaMemcpyAsync(w.ids, ids.data(), ids.size() * sizeof(std::int64_t),
+            w.upload_order(order, stream);
+            check_cuda(cudaMemcpyAsync(w.ids, host_input, ids.size() * sizeof(std::int64_t),
                                        cudaMemcpyHostToDevice, stream), "upload Qwen2 input IDs");
-            step(w, w.ids, rows, 0, false);
+            step(w, w.ids, rows, 0, false, 0);
             check_cuda(cudaMemcpyAsync(host_logits, w.logits, count * sizeof(float),
                                        cudaMemcpyDeviceToHost, stream), "download Qwen2 forward logits");
             commands_->wait();
             if (!std::all_of(host_logits, host_logits + count, [](float x) { return std::isfinite(x); })) {
                 throw std::invalid_argument("Qwen2 forward produced non-finite logits");
             }
+            restore_logits(host_logits, rows, order);
         }
         return output;
     }
 
-    py::array_t<std::int64_t> generate(const py::array& input, py::handle budget_arg, const py::tuple& eos_ids) {
+    py::array_t<std::int64_t> generate(const py::array& input, py::handle budget_arg, const py::tuple& eos_ids,
+                                      py::handle prefill_order) {
         auto ids = input_tokens(input);
         const auto rows = static_cast<int>(ids.size());
+        const auto order = get_permutation(prefill_order, rows, "Qwen2 CUDA prefill order");
         const auto budget = static_cast<int>(integer(budget_arg, "max_new_tokens", 0, positions_ - rows));
         std::vector<std::int64_t> eos;
         eos.reserve(eos_ids.size());
@@ -412,6 +469,8 @@ public:
         std::sort(eos.begin(), eos.end());
 
         if (budget != 0) {
+            const auto mapped = physical_prompt(ids, order);
+            const int last_prompt_row = order.empty() ? rows - 1 : order.inverse.back();
             py::gil_scoped_release release;
             const std::lock_guard lock(mutex_);
             const DeviceScope select(device_);
@@ -420,21 +479,31 @@ public:
             Workspace w(device_, rows, token_count, token_count - 1, hidden_, kv_width_, layers_.size(),
                         intermediate_, vocab_, true, uses_half_, !bases_.empty());
             const auto stream = commands_->stream();
-            check_cuda(cudaMemcpyAsync(w.ids, ids.data(), static_cast<std::size_t>(rows) * sizeof(std::int64_t),
+            w.upload_order(order, stream);
+            if (!vocabulary_.empty()) w.logical_token.allocate(sizeof(std::int64_t), "allocate Qwen2 selected logical ID");
+            const auto* host_input = mapped.empty() ? ids.data() : mapped.data();
+            check_cuda(cudaMemcpyAsync(w.ids, host_input, static_cast<std::size_t>(rows) * sizeof(std::int64_t),
                                        cudaMemcpyHostToDevice, stream), "upload Qwen2 prompt IDs");
 
             int used = rows;
             for (int i = 0; i < budget; ++i) {
                 if (i == 0) {
-                    step(w, w.ids, rows, 0, true);
+                    step(w, w.ids, rows, 0, true, last_prompt_row);
                 } else {
-                    step(w, w.ids + used - 1, 1, used - 1, true);
+                    step(w, w.ids + used - 1, 1, used - 1, true, 0);
                 }
-                kernels::argmax(w.logits, vocab_, w.ids + used, stream);
-                // Only the chosen token crosses to the host, for the public
-                // result and EOS. Its next embedding uses the same device ID.
+                const auto* logical = w.ids + used;
+                if (vocabulary_.empty()) {
+                    kernels::argmax(w.logits, vocab_, w.ids + used, stream);
+                } else {
+                    kernels::mapped_argmax(w.logits, vocab_, logical_vocabulary_.get<int>(),
+                                           w.logical_token.get<std::int64_t>(), w.ids + used, stream);
+                    logical = w.logical_token.get<std::int64_t>();
+                }
+                // Only the selected logical token crosses to the host for the
+                // public result and EOS. The next embedding uses its device row.
                 auto* chosen = ids.data() + used;
-                check_cuda(cudaMemcpyAsync(chosen, w.ids + used, sizeof(std::int64_t),
+                check_cuda(cudaMemcpyAsync(chosen, logical, sizeof(std::int64_t),
                                            cudaMemcpyDeviceToHost, stream), "download Qwen2 selected token");
                 commands_->wait();
                 if (*chosen < 0 || *chosen >= vocab_) {
@@ -452,6 +521,46 @@ public:
     }
 
 private:
+    std::vector<std::int64_t> physical_prompt(const std::vector<std::int64_t>& input,
+                                               const Permutation& order) const {
+        if (order.empty() && vocabulary_.empty()) return {};
+        std::vector<std::int64_t> output(input.size());
+        for (std::size_t physical = 0; physical < input.size(); ++physical) {
+            const auto id = input[order.empty() ? physical : static_cast<std::size_t>(order.forward[physical])];
+            output[physical] = vocabulary_.empty() ? id : vocabulary_.forward[id];
+        }
+        return output;
+    }
+
+    void restore_logits(float* logits, int rows, const Permutation& order) const {
+        if (order.empty() && vocabulary_.empty()) return;
+        // This is the public forward() host boundary. Only one extra vocabulary
+        // row is needed, even for the maximum permitted logit matrix.
+        std::vector<float> scratch(static_cast<std::size_t>(vocab_));
+        const auto row = [&](int i) { return logits + static_cast<std::size_t>(i) * vocab_; };
+        if (!order.empty()) {
+            std::vector<bool> visited(static_cast<std::size_t>(rows));
+            for (int i = 0; i < rows; ++i) {
+                if (visited[i] || order.forward[i] == i) continue;
+                auto source = i;
+                std::copy_n(row(i), vocab_, scratch.begin());
+                do {
+                    const auto destination = order.forward[source];
+                    std::swap_ranges(scratch.begin(), scratch.end(), row(destination));
+                    visited[source] = true;
+                    source = destination;
+                } while (source != i);
+            }
+        }
+        if (!vocabulary_.empty()) {
+            for (int r = 0; r < rows; ++r) {
+                auto* out = row(r);
+                std::copy_n(out, vocab_, scratch.begin());
+                for (int v = 0; v < vocab_; ++v) out[v] = scratch[vocabulary_.forward[v]];
+            }
+        }
+    }
+
     std::vector<std::int64_t> input_tokens(const py::array& input) const {
         if (input.ndim() != 1 || input.shape(0) <= 0 || input.shape(0) > positions_ ||
             !input.dtype().is(py::dtype::of<std::int64_t>()) ||
@@ -573,10 +682,12 @@ private:
         kernels::rmsnorm(input, weight.data.get(), weight.fp16, output, rows, hidden_, eps_, commands_->stream());
     }
 
-    void step(Workspace& w, const std::int64_t* input, int rows, int start, bool last_only) const {
+    void step(Workspace& w, const std::int64_t* input, int rows, int start, bool last_only,
+              int last_prompt_row) const {
         const auto stream = commands_->stream();
         const auto state_elements = static_cast<std::size_t>(rows) * hidden_;
         const auto mlp_elements = static_cast<std::size_t>(rows) * intermediate_;
+        const auto* positions = start == 0 ? w.row_positions.get<int>() : nullptr;
         kernels::embedding(input, embedding_->data.get(), embedding_->fp16, w.state, rows, hidden_, stream);
         for (std::size_t i = 0; i < layers_.size(); ++i) {
             const auto& layer = layers_[i];
@@ -585,10 +696,11 @@ private:
             linear(w.normalized, layer.k, rows, w.k, w);
             linear(w.normalized, layer.v, rows, w.v, w);
             kernels::rope(w.q, w.k, rows, heads_, kv_heads_, head_dim_, start,
-                          inverse_frequency_.get<float>(), stream);
+                          inverse_frequency_.get<float>(), stream, positions);
             kernels::attention(w.q, w.k, w.v, w.keys + i * w.kv_layer_stride,
                                w.values + i * w.kv_layer_stride, w.mixed,
-                               rows, heads_, kv_heads_, head_dim_, start, stream);
+                               rows, heads_, kv_heads_, head_dim_, start, stream,
+                               positions, w.key_rows.get<int>(), w.prefill_rows);
             linear(w.mixed, layer.o, rows, w.update, w);
             kernels::residual(w.state, w.update, state_elements, stream);
             rmsnorm(w.state, *layer.post_norm, w.normalized, rows);
@@ -598,7 +710,7 @@ private:
             linear(w.gate, layer.down, rows, w.update, w);
             kernels::residual(w.state, w.update, state_elements, stream);
         }
-        const float* final = last_only ? w.state + static_cast<std::size_t>(rows - 1) * hidden_ : w.state;
+        const float* final = last_only ? w.state + static_cast<std::size_t>(last_prompt_row) * hidden_ : w.state;
         const int output_rows = last_only ? 1 : rows;
         rmsnorm(final, *norm_, w.normalized, output_rows);
         linear(w.normalized, head_, output_rows, w.logits, w);
@@ -610,6 +722,8 @@ private:
     float eps_ = 0.0F;
     bool uses_half_ = false;
     Allocation inverse_frequency_;
+    Allocation logical_vocabulary_;
+    Permutation vocabulary_;
     std::unique_ptr<Commands> commands_;
     std::map<std::int64_t, Tensor> tensors_;
     std::map<std::int64_t, ProjectionBasis> bases_;
@@ -625,12 +739,12 @@ private:
 void bind_cuda_qwen2(py::module_& module) {
     py::class_<CudaQwen2>(module, "CudaQwen2",
                          "Device-resident Qwen2 inference with FP16/FP32 weights and FP32 KV caches.")
-        .def(py::init<const py::dict&, const py::dict&, int, const py::dict&>(),
+        .def(py::init<const py::dict&, const py::dict&, int, const py::dict&, py::handle>(),
              py::arg("config").noconvert(), py::arg("tensors").noconvert(), py::arg("device") = 0,
-             py::arg("bases").noconvert() = py::dict())
-        .def("forward", &CudaQwen2::forward, py::arg("input_ids").noconvert())
+             py::arg("bases").noconvert() = py::dict(), py::arg("vocab_map") = py::none())
+        .def("forward", &CudaQwen2::forward, py::arg("input_ids").noconvert(), py::arg("prefill_order") = py::none())
         .def("generate", &CudaQwen2::generate, py::arg("input_ids").noconvert(),
-             py::arg("max_new_tokens"), py::arg("eos_token_ids").noconvert());
+             py::arg("max_new_tokens"), py::arg("eos_token_ids").noconvert(), py::arg("prefill_order") = py::none());
 }
 
 } // namespace shieldtorch

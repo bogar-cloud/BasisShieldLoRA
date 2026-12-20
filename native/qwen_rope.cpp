@@ -1,10 +1,14 @@
+#include "shieldtorch/qwen_positions.hpp"
+
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <unordered_set>
 #include <vector>
 
 namespace py = pybind11;
@@ -16,6 +20,7 @@ namespace {
 // beyond Qwen2's context limits, and keeps adding per-token offsets safe.
 constexpr auto kMaxPosition =
     static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+constexpr py::ssize_t kMaxExplicitTokens = 1 << 20;
 
 std::uint64_t parse_position_start(py::handle value) {
     if (!PyLong_CheckExact(value.ptr())) {
@@ -35,7 +40,8 @@ std::uint64_t parse_position_start(py::handle value) {
     return static_cast<std::uint64_t>(position);
 }
 
-py::array_t<float> qwen2_rope(const py::array& x, py::handle position_start, double theta) {
+py::array_t<float> apply_rope(const py::array& x, py::handle position_start,
+                              const py::array* positions, double theta) {
     if (x.ndim() != 3 || x.shape(1) <= 0 || x.shape(2) <= 0 || x.shape(2) % 2 != 0) {
         throw py::value_error("x must have shape [tokens, heads, even head_dim], with positive heads and head_dim");
     }
@@ -57,10 +63,36 @@ py::array_t<float> qwen2_rope(const py::array& x, py::handle position_start, dou
     if (base == 0.0F) {
         throw py::value_error("theta must be finite and positive in float32");
     }
-    const auto start = parse_position_start(position_start);
     const auto tokens = static_cast<std::uint64_t>(x.shape(0));
-    if (tokens != 0 && tokens - 1 > kMaxPosition - start) {
-        throw py::value_error("token positions exceed the supported position range");
+    std::uint64_t start = 0, highest_position = 0;
+    std::vector<std::uint64_t> row_positions;
+    if (positions) {
+        if (x.shape(0) > kMaxExplicitTokens) {
+            throw py::value_error("explicit token positions exceed the supported token count");
+        }
+        const auto* const data = detail::qwen_position_data(*positions, x.shape(0), "positions");
+        std::unordered_set<std::uint64_t> seen;
+        seen.reserve(static_cast<std::size_t>(tokens));
+        row_positions.reserve(static_cast<std::size_t>(tokens));
+        for (std::size_t row = 0; row < tokens; ++row) {
+            if (data[row] < 0 || static_cast<std::uint64_t>(data[row]) > kMaxPosition) {
+                throw py::value_error("positions are outside the supported position range");
+            }
+            const auto position = static_cast<std::uint64_t>(data[row]);
+            if (!seen.insert(position).second) {
+                throw py::value_error("positions must be unique");
+            }
+            row_positions.push_back(position);
+            highest_position = std::max(highest_position, position);
+        }
+    } else {
+        start = parse_position_start(position_start);
+        if (tokens != 0) {
+            if (tokens - 1 > kMaxPosition - start) {
+                throw py::value_error("token positions exceed the supported position range");
+            }
+            highest_position = start + tokens - 1;
+        }
     }
 
     py::array_t<float> output({x.shape(0), x.shape(1), x.shape(2)});
@@ -71,7 +103,7 @@ py::array_t<float> qwen2_rope(const py::array& x, py::handle position_start, dou
     const auto heads = static_cast<std::size_t>(x.shape(1));
     const auto width = static_cast<std::size_t>(x.shape(2));
     const auto half = width / 2;
-    const auto last_position = static_cast<float>(start + tokens - 1);
+    const auto last_position = static_cast<float>(highest_position);
     std::vector<float> inverse_frequency(half);
     std::vector<float> cosine(half);
     std::vector<float> sine(half);
@@ -93,7 +125,8 @@ py::array_t<float> qwen2_rope(const py::array& x, py::handle position_start, dou
         // must not concurrently mutate the input NumPy buffer.
         py::gil_scoped_release release;
         for (std::uint64_t token = 0; token < tokens; ++token) {
-            const auto position = static_cast<float>(start + token);
+            const auto position = static_cast<float>(
+                positions ? row_positions[static_cast<std::size_t>(token)] : start + token);
             for (std::size_t j = 0; j < half; ++j) {
                 const auto phase = position * inverse_frequency[j];
                 cosine[j] = std::cos(phase);
@@ -116,12 +149,23 @@ py::array_t<float> qwen2_rope(const py::array& x, py::handle position_start, dou
     return output;
 }
 
+py::array_t<float> qwen2_rope(const py::array& x, py::handle position_start, double theta) {
+    return apply_rope(x, position_start, nullptr, theta);
+}
+
+py::array_t<float> qwen2_rope_positions(const py::array& x, const py::array& positions, double theta) {
+    return apply_rope(x, py::handle{}, &positions, theta);
+}
+
 }  // namespace
 
 void bind_qwen_rope(py::module_& module) {
     module.def("qwen2_rope", &qwen2_rope, py::arg("x").noconvert(),
                py::arg("position_start"), py::arg("theta"),
                "Apply Qwen2 split-half RoPE to CPU float32 [tokens, heads, head_dim] from position_start.");
+    module.def("qwen2_rope_positions", &qwen2_rope_positions, py::arg("x").noconvert(),
+               py::arg("positions").noconvert(), py::arg("theta"),
+               "Apply Qwen2 CPU float32 RoPE using the absolute int64 position of each physical row.");
 }
 
 }  // namespace shieldtorch

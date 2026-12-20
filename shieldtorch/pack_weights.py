@@ -1,4 +1,4 @@
-"""Convert trusted floating-point weights into a native ShieldTorch CPU arena.
+"""Convert trusted floating-point weights into a native ShieldTorch arena.
 
 The output contains no tensor names. Slots follow lexical source tensor-name
 order. A separate JSON manifest describes the offsets and exact output digest.
@@ -60,20 +60,29 @@ def _new_output(value: str | os.PathLike[str], suffix: str) -> Path:
     raise FileExistsError(f"refusing to overwrite: {final}")
 
 
-def _read_private_key(path: str | os.PathLike[str]) -> bytes:
+def _read_private_key(path: str | os.PathLike[str], *, label: str = "basis key") -> bytes:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(path, flags), "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
-            raise WeightPackingError("basis key must be a private regular file")
+            raise WeightPackingError(f"{label} must be a private regular file")
         if stat.S_IMODE(info.st_mode) & 0o077:
-            raise WeightPackingError("basis key file must have no group or other permissions (use 0600)")
+            raise WeightPackingError(f"{label} file must have no group or other permissions (use 0600)")
         if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
-            raise WeightPackingError("basis key file must be owned by the operator")
+            raise WeightPackingError(f"{label} file must be owned by the operator")
         key = stream.read(_MAX_KEY_BYTES + 1)
     if not _MIN_KEY_BYTES <= len(key) <= _MAX_KEY_BYTES:
-        raise WeightPackingError(f"basis key must contain {_MIN_KEY_BYTES} to {_MAX_KEY_BYTES} raw bytes")
+        raise WeightPackingError(f"{label} must contain {_MIN_KEY_BYTES} to {_MAX_KEY_BYTES} raw bytes")
     return key
+
+
+def _native_packer():
+    try:
+        return importlib.import_module("shieldtorch._core")
+    except ModuleNotFoundError as exc:
+        if exc.name != "shieldtorch._core":
+            raise
+        raise WeightPackingError("install the native ShieldTorch extension before packing weights") from exc
 
 
 def _read_tensors(path: Path, trusted_bin: bool) -> tuple[Mapping, object | None]:
@@ -214,12 +223,7 @@ def _pack_prepared(
     source_digest_hex: str | None,
     dtype: str,
 ) -> ArenaManifest:
-    try:
-        native = importlib.import_module("shieldtorch._core")
-    except ModuleNotFoundError as exc:
-        if exc.name != "shieldtorch._core":
-            raise
-        raise WeightPackingError("install the native ShieldTorch extension before packing weights") from exc
+    native = _native_packer()
     import numpy as np
 
     from .arena import ArenaManifest
@@ -327,7 +331,15 @@ def pack_tensor_state(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments[:1] == ["qwen2"]:
+        from .pack_qwen2 import main as qwen2_main
+
+        return qwen2_main(arguments[1:], prog=f"{Path(sys.argv[0]).name} qwen2")
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="For a complete Qwen2 snapshot and optional vocabulary row layout: %(prog)s qwen2 --help",
+    )
     parser.add_argument("source", type=Path, help="trusted .safetensors or explicitly approved tensor-only .bin")
     parser.add_argument("--output", type=Path, required=True, help="new .shield arena")
     parser.add_argument("--manifest", type=Path, required=True, help="new JSON manifest beside the arena")
@@ -336,7 +348,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--linear", action="append", default=[], metavar="TENSOR", help="rank-2 source tensor for basis conversion; repeat as needed")
     parser.add_argument("--basis-key-file", type=Path, help="private raw basis key file (mode 0600)")
     parser.add_argument("--basis-source-sha256", metavar="HEX", help="trusted pre-pack manifest SHA-256 (not output arena SHA-256)")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(arguments)
     try:
         pack_weights(
             args.source, args.output, args.manifest, linear_names=args.linear,

@@ -105,3 +105,50 @@ def test_cuda_requested_missing_resident_graph_does_not_publish_ready(tmp_path, 
         gate.initialize(lambda bundle: NativeCausalLM.from_pretrained(bundle, device="cuda"))
     assert not gate.ready
     assert gate.state.value == "failed"
+
+
+def test_cuda_resident_keeps_logical_ids_and_passes_optional_prefill_order(tmp_path, monkeypatch):
+    gate, graph, _ = _gate(tmp_path)
+    _fake_cuda_device(monkeypatch, 0)
+    logical = [1, 4, 8, 5]
+    orders = []
+
+    class Backend:
+        def __init__(self, config, weights, device, bases):
+            assert config == graph
+
+        def _record(self, ids, order):
+            np.testing.assert_array_equal(ids, logical)
+            assert order.dtype == np.int64 and order.ndim == 1 and order.flags.c_contiguous
+            assert sorted(order.tolist()) == list(range(len(logical)))
+            orders.append(order.tolist())
+
+        def forward(self, ids, order):
+            self._record(ids, order)
+            return np.zeros((ids.size, graph["vocab_size"]), dtype=np.float32)
+
+        def generate(self, ids, budget, eos, order):
+            self._record(ids, order)
+            assert eos == (5,)
+            return np.array([logical + [5]], dtype=np.int64)
+
+    monkeypatch.setattr(_core, "CudaQwen2", Backend, raising=False)
+    model = gate.initialize(lambda bundle: NativeCausalLM.from_pretrained(bundle, device="cuda:0"))
+    assert model.vocab_size == graph["vocab_size"]
+    assert model.max_position_embeddings == graph["max_position_embeddings"]
+    assert model.eos_token_ids == ()
+    model.forward(logical, prefill_seed=42)
+    model(logical, prefill_seed=42)
+    model.generate(logical, max_new_tokens=1, eos_token_id=5, prefill_seed=42)
+    assert len(orders) == 3 and orders[0] == orders[1] == orders[2]
+    assert orders[0] != list(range(len(logical)))
+
+
+@pytest.mark.parametrize("seed", [True, -1, 2**64, 1.0, "1"])
+def test_prefill_seed_does_not_coerce_non_uint64_input(tmp_path, seed):
+    gate, _, _ = _gate(tmp_path)
+    model = gate.initialize(NativeCausalLM.from_pretrained)
+    with pytest.raises(ValueError, match="unsigned 64-bit integer"):
+        model.forward([1, 4], prefill_seed=seed)
+    with pytest.raises(ValueError, match="unsigned 64-bit integer"):
+        model.generate([1, 4], max_new_tokens=0, prefill_seed=seed)

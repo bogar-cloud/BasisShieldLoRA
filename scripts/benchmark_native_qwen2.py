@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Compare two local ShieldTorch Qwen2 builds on the same verified arena and prompt.
 
-Compile the native extension in each checkout first. This tool neither builds
+Compile the native extension in each checkout first. Both workers share the
+same arena by default; a separately trusted candidate can use a keyed layout.
+This tool neither builds
 code nor downloads weights. CUDA mode uses one physical GPU (nvidia-smi index
 or UUID), exposed to each fresh worker as cuda:0. Results are JSON on stdout.
 Generation samples include prefill, decode, and the final transfer of token IDs.
@@ -52,6 +54,15 @@ def _positive(text: str) -> int:
         raise argparse.ArgumentTypeError("expected a positive integer") from exc
     if value <= 0:
         raise argparse.ArgumentTypeError("expected a positive integer")
+    return value
+
+def _uint64(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected an unsigned 64-bit integer") from exc
+    if not 0 <= value < 2**64:
+        raise argparse.ArgumentTypeError("expected an unsigned 64-bit integer")
     return value
 
 
@@ -140,7 +151,11 @@ def _worker(spec: dict) -> dict:
         raise RuntimeError("CUDA device 0 is not available in this checkout build")
 
     def initialize(verified):
-        model = NativeCausalLM.from_pretrained(verified, device=device)
+        options = {}
+        if spec.get("key_file") is not None:
+            from shieldtorch.pack_weights import _read_private_key
+            options["key"] = _read_private_key(spec["key_file"])
+        model = NativeCausalLM.from_pretrained(verified, device=device, **options)
         if not isinstance(model, Qwen2CausalLM) or model.device != device:
             raise RuntimeError(f"verified model did not load the native Qwen2 profile on {device}")
         return model
@@ -155,6 +170,8 @@ def _worker(spec: dict) -> dict:
     prompt = np.array([spec["input_ids"]], dtype=np.int64)
     budget = spec["max_new_tokens"]
     kwargs = {"eos_token_id": None} if spec["ignore_eos"] else {}
+    if spec.get("prefill_seed") is not None:
+        kwargs["prefill_seed"] = spec["prefill_seed"]
     new_ids = None
     samples = []
 
@@ -284,6 +301,10 @@ def main() -> int:
     parser.add_argument("--candidate-checkout", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--bundle", type=Path, required=True)
     parser.add_argument("--trusted-manifest", type=Path, required=True)
+    parser.add_argument("--candidate-bundle", type=Path, help="optional separately packed candidate bundle")
+    parser.add_argument("--candidate-trusted-manifest", type=Path, help="trusted manifest for --candidate-bundle")
+    parser.add_argument("--candidate-key-file", type=Path, help="private candidate key file; not reported")
+    parser.add_argument("--candidate-prefill-seed", type=_uint64, help="explicit candidate prefill layout seed")
     prompt = parser.add_mutually_exclusive_group(required=True)
     prompt.add_argument("--input-ids", type=_ids, help="flat JSON token-ID array")
     prompt.add_argument("--input-ids-file", type=Path, help="file containing a flat JSON token-ID array")
@@ -315,13 +336,28 @@ def main() -> int:
             "repeats": args.repeats,
             "ignore_eos": args.ignore_eos,
         }
+        if (args.candidate_bundle is None) != (args.candidate_trusted_manifest is None):
+            raise ValueError("--candidate-bundle and --candidate-trusted-manifest are required together")
+        candidate_spec = spec.copy()
+        if args.candidate_bundle is not None:
+            candidate_manifest = args.candidate_trusted_manifest.resolve(strict=True)
+            candidate_spec.update(
+                bundle=str(args.candidate_bundle.resolve(strict=True)),
+                trusted_manifest=str(candidate_manifest),
+                manifest_sha256=_sha256_file(candidate_manifest),
+            )
+        if args.candidate_key_file is not None:
+            # Do not resolve symlinks before the worker's no-follow key reader.
+            candidate_spec["key_file"] = os.path.abspath(args.candidate_key_file)
+        if args.candidate_prefill_seed is not None:
+            candidate_spec["prefill_seed"] = args.candidate_prefill_seed
         baseline_checkout = args.baseline_checkout.resolve(strict=True)
         candidate_checkout = args.candidate_checkout.resolve(strict=True)
         gpu = _gpu_stats(args.gpu) if args.device == "cuda" else None
         print("Benchmarking baseline build...", file=sys.stderr, flush=True)
         baseline = _run(spec, baseline_checkout, gpu, args.sample_interval_ms)
         print("Benchmarking candidate build...", file=sys.stderr, flush=True)
-        candidate = _run(spec, candidate_checkout, gpu, args.sample_interval_ms)
+        candidate = _run(candidate_spec, candidate_checkout, gpu, args.sample_interval_ms)
         comparison = _comparison(baseline, candidate, args.expected_new_token_ids)
     except (argparse.ArgumentTypeError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         parser.exit(2, f"{parser.prog}: {exc}\n")
@@ -329,6 +365,8 @@ def main() -> int:
     print(json.dumps({
         "schema_version": 1,
         "manifest_sha256": spec["manifest_sha256"],
+        "candidate_manifest_sha256": candidate_spec["manifest_sha256"],
+        "candidate_prefill_layout": args.candidate_prefill_seed is not None,
         "input_ids": spec["input_ids"],
         "max_new_tokens": spec["max_new_tokens"],
         "ignore_eos": spec["ignore_eos"],

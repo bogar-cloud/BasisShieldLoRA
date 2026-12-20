@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -21,8 +22,15 @@ from math import prod
 from pathlib import Path
 
 from .manifest import BundleEntry, BundleManifest
-from .pack_weights import WeightPackingError, pack_tensor_state
-from .qwen2_config import QWEN2_PROFILE, validate_qwen2_arena, validate_qwen2_config
+from .pack_weights import (
+    _SHA256,
+    WeightPackingError,
+    _native_packer,
+    _pack_prepared,
+    _prepare_request,
+    _read_private_key,
+)
+from .qwen2_config import QWEN2_PROFILE, QWEN2_VOCAB_LAYOUT, validate_qwen2_arena, validate_qwen2_config
 
 ARENA_FILE = "weights.shield"
 ARENA_MANIFEST = "arena.json"
@@ -366,6 +374,45 @@ def _publish(stage: Path, output: Path) -> None:
         raise
 
 
+def _vocab_request(
+    key_file: str | os.PathLike[str] | None, source_digest_hex: str | None,
+) -> tuple[bytes, str] | None:
+    if key_file is None and source_digest_hex is None:
+        return None
+    if key_file is None or type(source_digest_hex) is not str or not _SHA256.fullmatch(source_digest_hex):
+        raise WeightPackingError("vocabulary layout needs a private key file and a lowercase pre-pack SHA-256")
+    if os.name != "posix":
+        raise WeightPackingError("vocabulary key-file packing requires POSIX file permissions")
+    return _read_private_key(key_file, label="vocabulary key"), source_digest_hex
+
+
+def _permute_vocab_rows(state: dict, graph: dict, key: bytes, source_digest_hex: str) -> dict:
+    """Reindex only the embedding and untied output weight on the physical row axis."""
+    import numpy as np
+
+    native = _native_packer()
+    vocab_size = graph["vocab_size"]
+    try:
+        permutation = native._qwen2_vocab_permutation
+        key_tag = native._qwen2_vocab_key_tag
+    except AttributeError as exc:
+        raise WeightPackingError("rebuild the native ShieldTorch extension for the vocabulary layout") from exc
+    logical_to_physical = permutation(vocab_size, key, source_digest_hex)
+    for name in (_EMBED, _HEAD):
+        if name in state:
+            rows = np.empty_like(state[name], order="C")
+            rows[logical_to_physical] = state[name]
+            state[name] = rows
+    return validate_qwen2_config({
+        **graph,
+        "vocab_layout": {
+            "algorithm": QWEN2_VOCAB_LAYOUT,
+            "source_manifest_sha256": source_digest_hex,
+            "key_tag": key_tag(vocab_size, key, source_digest_hex),
+        },
+    })
+
+
 def pack_qwen2(
     snapshot: str | os.PathLike[str],
     output: str | os.PathLike[str],
@@ -374,6 +421,8 @@ def pack_qwen2(
     linear_names: Iterable[str] = (),
     basis_key_file: str | os.PathLike[str] | None = None,
     source_digest_hex: str | None = None,
+    vocab_key_file: str | os.PathLike[str] | None = None,
+    vocab_source_digest_hex: str | None = None,
 ) -> Path:
     """Pack a local Qwen2 snapshot and return the new bundle manifest path.
 
@@ -381,12 +430,16 @@ def pack_qwen2(
     bases are optional and applied only to explicitly selected eligible weights
     using a caller-provided trusted input-manifest digest, never the output digest.
     Tokenizers are not loaded, rewritten or copied by the native weights packer.
+    The optional vocabulary layout reorders embedding and LM head rows, but
+    leaves tokenizer and stop IDs unchanged. It is not encryption. If both
+    layouts are enabled, packing and loading use one shared operator key.
     """
     if type(dtype) is not str or dtype not in {"float16", "float32"}:
         raise WeightPackingError("Qwen2 storage dtype must be 'float16' or 'float32'")
     if isinstance(linear_names, (str, bytes)):
         raise WeightPackingError("linear_names must be a collection of tensor names")
     selection = tuple(linear_names)
+    vocab_request = _vocab_request(vocab_key_file, vocab_source_digest_hex)
     root = Path(snapshot).resolve(strict=True)
     if not root.is_dir():
         raise NotADirectoryError(root)
@@ -400,10 +453,17 @@ def pack_qwen2(
 
     with tempfile.TemporaryDirectory(prefix=".shieldtorch-qwen2-", dir=destination.parent) as tmp:
         stage = Path(tmp)
-        arena = pack_tensor_state(
-            state, stage / ARENA_FILE, stage / ARENA_MANIFEST, linear_names=selection,
+        prepared = _prepare_request(
+            stage / ARENA_FILE, stage / ARENA_MANIFEST, linear_names=selection,
             basis_key_file=basis_key_file, source_digest_hex=source_digest_hex, dtype=dtype,
         )
+        if vocab_request is not None:
+            vocab_key, vocab_digest = vocab_request
+            basis_key = prepared[3]
+            if basis_key is not None and not hmac.compare_digest(basis_key, vocab_key):
+                raise WeightPackingError("vocabulary and projection basis layouts require the same operator key")
+            graph = _permute_vocab_rows(state, graph, vocab_key, vocab_digest)
+        arena = _pack_prepared(state, None, *prepared, source_digest_hex, dtype)
         validate_qwen2_arena(graph, arena)
         graph_data = (json.dumps(graph, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
         graph_entry = _write(stage / NATIVE_CONFIG, graph_data)
@@ -418,19 +478,25 @@ def pack_qwen2(
     return destination / BUNDLE_MANIFEST
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> int:
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument("snapshot", type=Path, help="trusted local Qwen2 Hugging Face snapshot directory")
     parser.add_argument("--output", required=True, type=Path, help="new directory for the native bundle")
     parser.add_argument("--dtype", choices=("float16", "float32"), default="float16", help="arena storage dtype (default: float16)")
     parser.add_argument("--linear", action="append", default=[], metavar="TENSOR", help="eligible Qwen2 projection for optional basis conversion; repeat as needed")
     parser.add_argument("--basis-key-file", type=Path, help="private raw basis key file (mode 0600)")
     parser.add_argument("--basis-source-sha256", metavar="HEX", help="trusted pre-pack manifest SHA-256")
+    parser.add_argument("--vocab-key-file", type=Path, help="private raw vocabulary-layout key file (mode 0600)")
+    parser.add_argument(
+        "--vocab-source-sha256", metavar="HEX",
+        help="trusted pre-pack manifest SHA-256 for the vocabulary layout (not the output digest)",
+    )
     args = parser.parse_args(argv)
     try:
         result = pack_qwen2(
             args.snapshot, args.output, dtype=args.dtype, linear_names=args.linear,
             basis_key_file=args.basis_key_file, source_digest_hex=args.basis_source_sha256,
+            vocab_key_file=args.vocab_key_file, vocab_source_digest_hex=args.vocab_source_sha256,
         )
     except (OSError, ValueError, TypeError, RuntimeError, ImportError) as exc:
         print(f"shieldtorch Qwen2 packing failed: {exc}", file=sys.stderr)

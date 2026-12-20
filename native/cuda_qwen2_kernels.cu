@@ -69,8 +69,9 @@ __device__ float block_reduce(float value, float* scratch, bool maximum) {
     return result;
 }
 
+template <bool Shuffled>
 __global__ void rotary(float* q, float* k, int rows, int heads, int kv_heads,
-                       int width, int start, const float* inverse_freq) {
+                       int width, int start, const float* inverse_freq, const int* row_positions) {
     const auto half = static_cast<unsigned>(width / 2);
     const auto all_heads = static_cast<unsigned>(heads + kv_heads);
     const std::size_t count = static_cast<std::size_t>(rows) * all_heads * half;
@@ -83,8 +84,9 @@ __global__ void rotary(float* q, float* k, int rows, int heads, int kv_heads,
             ? q + (row * heads + head) * width
             : k + (row * kv_heads + head - heads) * width;
         float sine, cosine;
-        sincosf(static_cast<float>(static_cast<std::size_t>(start) + row) *
-                inverse_freq[channel], &sine, &cosine);
+        const auto position = Shuffled ? static_cast<std::size_t>(row_positions[row])
+                                       : static_cast<std::size_t>(start) + row;
+        sincosf(static_cast<float>(position) * inverse_freq[channel], &sine, &cosine);
         const float a = base[channel];
         const float b = base[half + channel];
         base[channel] = a * cosine - b * sine;
@@ -104,11 +106,13 @@ __global__ void append_kv(float* key, float* value, const float* k, const float*
 // One CTA owns an entire (query token, query head) row and reduces a fixed
 // tile of keys at a time. This avoids allocating scores or a causal mask of
 // size tokens squared. K and V are never expanded across grouped heads.
-template <bool SingleChannel>
+template <bool SingleChannel, bool Shuffled>
 __global__ void grouped_attention(const float* q, const float* k, const float* v,
                                   float* out, int rows, int heads, int kv_heads,
-                                  int width, int start) {
+                                  int width, int start, const int* row_positions,
+                                  const int* logical_to_physical, unsigned prefill_rows) {
     __shared__ float weight[kAttentionTile];
+    __shared__ unsigned cache_row[kAttentionTile];
     __shared__ float previous_multiplier;
     __shared__ float normalizer;
     extern __shared__ float wide_accumulator[];
@@ -124,7 +128,8 @@ __global__ void grouped_attention(const float* q, const float* k, const float* v
     for (std::size_t row_head = blockIdx.x; row_head < count; row_head += gridDim.x) {
         const unsigned row = static_cast<unsigned>(row_head / heads);
         const unsigned head = static_cast<unsigned>(row_head % heads);
-        const unsigned visible = static_cast<unsigned>(start) + row + 1U;
+        const unsigned visible = Shuffled && row_positions
+            ? static_cast<unsigned>(row_positions[row]) + 1U : static_cast<unsigned>(start) + row + 1U;
         const auto* const q_row = q + row_head * width;
         const auto* const k_head = k + (head / group) * width;
         const auto* const v_head = v + (head / group) * width;
@@ -142,7 +147,10 @@ __global__ void grouped_attention(const float* q, const float* k, const float* v
             // One warp handles one dot at a time. Lanes access adjacent
             // channels of the same head, for a coalesced cache read.
             for (unsigned j = warp; j < active; j += kAttnThreads / kWarp) {
-                const auto* const k_row = k_head + static_cast<std::size_t>(first + j) * kv_stride;
+                const unsigned logical = first + j;
+                const unsigned physical = Shuffled && logical < prefill_rows
+                    ? static_cast<unsigned>(logical_to_physical[logical]) : logical;
+                const auto* const k_row = k_head + static_cast<std::size_t>(physical) * kv_stride;
                 float dot = 0.0F;
                 for (unsigned d = lane; d < static_cast<unsigned>(width); d += kWarp) {
                     dot = fmaf(q_row[d], k_row[d], dot);
@@ -151,6 +159,7 @@ __global__ void grouped_attention(const float* q, const float* k, const float* v
                 if (!lane) {
                     // -Inf must not be mistaken for a masked entry.
                     weight[j] = isfinite(score) ? score : CUDART_NAN_F;
+                    if constexpr (Shuffled) cache_row[j] = physical;
                 }
             }
             __syncthreads();
@@ -179,7 +188,8 @@ __global__ void grouped_attention(const float* q, const float* k, const float* v
                 }
                 acc *= previous_multiplier;
                 for (unsigned j = 0; j < active; ++j) {
-                    const auto src = static_cast<std::size_t>(first + j) * kv_stride + d;
+                    const auto physical = Shuffled ? cache_row[j] : first + j;
+                    const auto src = static_cast<std::size_t>(physical) * kv_stride + d;
                     acc = fmaf(weight[j], v_head[src], acc);
                 }
                 if constexpr (SingleChannel) {
@@ -285,53 +295,67 @@ __global__ void add_bias(float* x, const Weight* values, std::size_t count, unsi
     }
 }
 
-__device__ void choose(float value, int index, float& best_value, int& best_index) {
+template <bool Mapped>
+__device__ void choose(float value, int index, int physical, float& best_value, int& best_index,
+                       int& best_physical) {
     if (value > best_value || (value == best_value && index < best_index)) {
         best_value = value;
         best_index = index;
+        if constexpr (Mapped) best_physical = physical;
     }
 }
 
-__device__ void warp_choose(float& value, int& index, int& bad) {
+template <bool Mapped>
+__device__ void warp_choose(float& value, int& index, int& physical, int& bad) {
     for (unsigned step = kWarp / 2; step; step /= 2) {
         const float other_value = __shfl_xor_sync(kMask, value, step);
         const auto other_index = __shfl_xor_sync(kMask, index, step);
+        const auto other_physical = Mapped ? __shfl_xor_sync(kMask, physical, step) : 0;
         bad |= __shfl_xor_sync(kMask, bad, step);
-        choose(other_value, other_index, value, index);
+        choose<Mapped>(other_value, other_index, other_physical, value, index, physical);
     }
 }
 
-__global__ void select_token(const float* logits, int vocab, std::int64_t* result) {
+template <bool Mapped>
+__global__ void select_token(const float* logits, int vocab, std::int64_t* result,
+                             const int* physical_to_logical, std::int64_t* physical_result) {
     __shared__ float warp_value[kThreads / kWarp];
     __shared__ int warp_index[kThreads / kWarp];
+    __shared__ int warp_physical[kThreads / kWarp];
     __shared__ int warp_bad[kThreads / kWarp];
     const unsigned warp = threadIdx.x / kWarp;
     const unsigned lane = threadIdx.x % kWarp;
     float best_value = -CUDART_INF_F;
     int best_index = vocab;
+    int best_physical = vocab;
     int bad = 0;
     for (std::size_t i = threadIdx.x; i < static_cast<std::size_t>(vocab); i += blockDim.x) {
         const float candidate = logits[i];
         if (isfinite(candidate)) {
-            choose(candidate, static_cast<int>(i), best_value, best_index);
+            const auto physical = static_cast<int>(i);
+            const auto logical = Mapped ? physical_to_logical[i] : physical;
+            choose<Mapped>(candidate, logical, physical, best_value, best_index, best_physical);
         } else {
             bad = 1;
         }
     }
-    warp_choose(best_value, best_index, bad);
+    warp_choose<Mapped>(best_value, best_index, best_physical, bad);
     if (!lane) {
         warp_value[warp] = best_value;
         warp_index[warp] = best_index;
+        if constexpr (Mapped) warp_physical[warp] = best_physical;
         warp_bad[warp] = bad;
     }
     __syncthreads();
     if (warp == 0) {
         best_value = lane < kThreads / kWarp ? warp_value[lane] : -CUDART_INF_F;
         best_index = lane < kThreads / kWarp ? warp_index[lane] : vocab;
+        if constexpr (Mapped) best_physical = lane < kThreads / kWarp ? warp_physical[lane] : vocab;
         bad = lane < kThreads / kWarp ? warp_bad[lane] : 0;
-        warp_choose(best_value, best_index, bad);
+        warp_choose<Mapped>(best_value, best_index, best_physical, bad);
         if (!lane) {
             *result = bad ? -1 : best_index;
+            if constexpr (Mapped) *physical_result = bad ? -1 : best_physical;
         }
     }
 }
@@ -339,33 +363,58 @@ __global__ void select_token(const float* logits, int vocab, std::int64_t* resul
 }  // namespace
 
 void rope(float* q, float* k, int rows, int heads, int kv_heads, int head_dim,
-          int start, const float* inverse_freq, cudaStream_t stream) {
+          int start, const float* inverse_freq, cudaStream_t stream, const int* row_positions) {
     if (!rows) return;
     const auto count = static_cast<std::size_t>(rows) * (heads + kv_heads) * (head_dim / 2);
-    rotary<<<grid_for(count, kThreads), kThreads, 0, stream>>>(
-        q, k, rows, heads, kv_heads, head_dim, start, inverse_freq);
+    const auto blocks = grid_for(count, kThreads);
+    if (row_positions) {
+        rotary<true><<<blocks, kThreads, 0, stream>>>(
+            q, k, rows, heads, kv_heads, head_dim, start, inverse_freq, row_positions);
+    } else {
+        rotary<false><<<blocks, kThreads, 0, stream>>>(
+            q, k, rows, heads, kv_heads, head_dim, start, inverse_freq, nullptr);
+    }
     check(cudaGetLastError(), "launch CUDA Qwen2 RoPE");
+}
+
+template <bool Shuffled>
+void launch_grouped_attention(const float* q, const float* key_cache, const float* value_cache,
+                              float* out, int rows, int heads, int kv_heads, int head_dim,
+                              int start, cudaStream_t stream, const int* row_positions,
+                              const int* logical_to_physical, int prefill_rows) {
+    const auto blocks = grid_for(static_cast<std::size_t>(rows) * heads, 1);
+    if (head_dim <= static_cast<int>(kAttnThreads)) {
+        grouped_attention<true, Shuffled><<<blocks, kAttnThreads, 0, stream>>>(
+            q, key_cache, value_cache, out, rows, heads, kv_heads, head_dim, start,
+            row_positions, logical_to_physical, static_cast<unsigned>(prefill_rows));
+    } else {
+        const auto shared_bytes = static_cast<std::size_t>(head_dim) * sizeof(float);
+        grouped_attention<false, Shuffled><<<blocks, kAttnThreads, shared_bytes, stream>>>(
+            q, key_cache, value_cache, out, rows, heads, kv_heads, head_dim, start,
+            row_positions, logical_to_physical, static_cast<unsigned>(prefill_rows));
+    }
+    check(cudaGetLastError(), "launch CUDA Qwen2 grouped causal attention");
 }
 
 void attention(const float* q, const float* k, const float* v, float* key_cache,
                float* value_cache, float* out, int rows, int heads, int kv_heads,
-               int head_dim, int start, cudaStream_t stream) {
+               int head_dim, int start, cudaStream_t stream, const int* row_positions,
+               const int* logical_to_physical, int prefill_rows) {
     if (!rows) return;
     const auto stride = static_cast<std::size_t>(kv_heads) * head_dim;
     const auto count = static_cast<std::size_t>(rows) * stride;
+    // Prompt K/V stays in physical prefill order. Decoded rows are appended
+    // normally, after the prompt region. Read keys in logical causal order.
     append_kv<<<grid_for(count, kThreads), kThreads, 0, stream>>>(
         key_cache, value_cache, k, v, count, static_cast<std::size_t>(start) * stride);
     check(cudaGetLastError(), "launch CUDA Qwen2 KV-cache append");
-    const auto blocks = grid_for(static_cast<std::size_t>(rows) * heads, 1);
-    if (head_dim <= static_cast<int>(kAttnThreads)) {
-        grouped_attention<true><<<blocks, kAttnThreads, 0, stream>>>(
-            q, key_cache, value_cache, out, rows, heads, kv_heads, head_dim, start);
+    if (logical_to_physical) {
+        launch_grouped_attention<true>(q, key_cache, value_cache, out, rows, heads, kv_heads,
+                                      head_dim, start, stream, row_positions, logical_to_physical, prefill_rows);
     } else {
-        const auto shared_bytes = static_cast<std::size_t>(head_dim) * sizeof(float);
-        grouped_attention<false><<<blocks, kAttnThreads, shared_bytes, stream>>>(
-            q, key_cache, value_cache, out, rows, heads, kv_heads, head_dim, start);
+        launch_grouped_attention<false>(q, key_cache, value_cache, out, rows, heads, kv_heads,
+                                       head_dim, start, stream, nullptr, nullptr, 0);
     }
-    check(cudaGetLastError(), "launch CUDA Qwen2 grouped causal attention");
 }
 
 void embedding(const std::int64_t* ids, const void* weight, bool fp16,
@@ -430,7 +479,14 @@ void bias(float* x, const void* values, bool fp16, std::size_t count, int width,
 }
 
 void argmax(const float* logits, int vocab, std::int64_t* result, cudaStream_t stream) {
-    select_token<<<1, kThreads, 0, stream>>>(logits, vocab, result);
+    select_token<false><<<1, kThreads, 0, stream>>>(logits, vocab, result, nullptr, nullptr);
+    check(cudaGetLastError(), "launch CUDA Qwen2 greedy token selection");
+}
+
+void mapped_argmax(const float* logits, int vocab, const int* physical_to_logical,
+                   std::int64_t* logical_result, std::int64_t* physical_result, cudaStream_t stream) {
+    select_token<true><<<1, kThreads, 0, stream>>>(
+        logits, vocab, logical_result, physical_to_logical, physical_result);
     check(cudaGetLastError(), "launch CUDA Qwen2 greedy token selection");
 }
 

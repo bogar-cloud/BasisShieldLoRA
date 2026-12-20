@@ -26,6 +26,8 @@ namespace {
 constexpr std::size_t kDigestBytes = 32;
 constexpr std::uint64_t kMaxWidth = 1U << 20;
 constexpr std::string_view kDomain = "shieldtorch.input-basis.v1";
+constexpr std::string_view kQwenVocabDomain = "shieldtorch.qwen2.vocab-layout.v1";
+constexpr std::string_view kQwenVocabTagDomain = "shieldtorch.qwen2.vocab-key-tag.v1";
 
 std::uint64_t uint64_arg(const py::object& value, const char* name) {
     if (!PyLong_CheckExact(value.ptr())) {
@@ -238,6 +240,204 @@ py::array_t<float> apply_input_basis(const py::array& x, const py::object& key,
     return InputBasis(width, key, digest, uint64_arg(slot, "slot")).apply(x);
 }
 
+struct QwenVocabInput {
+    std::size_t width;
+    const unsigned char* key;
+    std::size_t key_size;
+    std::vector<unsigned char> message;
+};
+
+QwenVocabInput qwen_vocab_input(const py::object& width, const py::object& key,
+                                const py::object& digest_hex, std::string_view domain) {
+    const auto parsed_width = uint64_arg(width, "vocab_size");
+    if (parsed_width == 0 || parsed_width > kMaxWidth) {
+        throw py::value_error("vocab_size must be between 1 and 1048576");
+    }
+    if (!PyBytes_CheckExact(key.ptr())) {
+        throw py::type_error("key_bytes must be raw bytes");
+    }
+    const auto key_size = PyBytes_GET_SIZE(key.ptr());
+    if (key_size < 32 || key_size > 4096) {
+        throw py::value_error("key_bytes must contain between 32 and 4096 bytes");
+    }
+    const auto digest = decode_digest(digest_hex);
+
+    std::vector<unsigned char> message(domain.begin(), domain.end());
+    message.reserve(domain.size() + 1 + kDigestBytes + 2 * sizeof(std::uint64_t));
+    message.push_back(0);
+    message.insert(message.end(), digest.begin(), digest.end());
+    append_uint64(message, parsed_width);
+    return {static_cast<std::size_t>(parsed_width),
+            reinterpret_cast<const unsigned char*>(PyBytes_AS_STRING(key.ptr())),
+            static_cast<std::size_t>(key_size), std::move(message)};
+}
+
+struct CleansedDigest {
+    detail::Sha256Digest digest{};
+    ~CleansedDigest() { detail::cleanse(digest.data(), digest.size()); }
+};
+
+class QwenVocabDraws {
+public:
+    explicit QwenVocabDraws(QwenVocabInput& input) : input_(input) {
+        input_.message.resize(input_.message.size() + sizeof(counter_));
+    }
+
+    std::uint64_t below(std::uint64_t bound) {
+        const auto threshold = (std::uint64_t{0} - bound) % bound;
+        for (;;) {
+            const auto draw = next();
+            if (draw >= threshold) return draw % bound;
+        }
+    }
+
+private:
+    std::uint64_t next() {
+        if (offset_ == kDigestBytes) {
+            if (counter_ == std::numeric_limits<std::uint64_t>::max()) {
+                throw std::overflow_error("vocabulary permutation draw counter exhausted");
+            }
+            auto counter = counter_++;
+            auto* encoded = input_.message.data() + input_.message.size() - sizeof(counter);
+            for (std::size_t i = 0; i < sizeof(counter); ++i) {
+                encoded[i] = static_cast<unsigned char>(counter & 0xFFU);
+                counter >>= 8U;
+            }
+            detail::hmac_sha256(input_.key, input_.key_size, input_.message.data(),
+                                input_.message.size(), output_.digest);
+            offset_ = 0;
+        }
+        std::uint64_t value = 0;
+        for (std::size_t i = 0; i < sizeof(value); ++i) {
+            value |= static_cast<std::uint64_t>(output_.digest[offset_++]) << (8U * i);
+        }
+        return value;
+    }
+
+    QwenVocabInput& input_;
+    CleansedDigest output_;
+    std::uint64_t counter_ = 0;
+    std::size_t offset_ = kDigestBytes;
+};
+
+py::array_t<std::int64_t> qwen_vocab_permutation(const py::object& width,
+                                               const py::object& key,
+                                               const py::object& digest_hex) {
+    auto input = qwen_vocab_input(width, key, digest_hex, kQwenVocabDomain);
+    QwenVocabDraws rng(input);
+    py::array_t<std::int64_t> permutation(static_cast<py::ssize_t>(input.width));
+    auto* tau = permutation.mutable_data();
+    {
+        // The py::object arguments keep the immutable key alive for the call.
+        py::gil_scoped_release release;
+        std::iota(tau, tau + input.width, std::int64_t{0});
+        for (auto bound = input.width; bound > 1; --bound) {
+            const auto index = static_cast<std::size_t>(rng.below(bound));
+            std::swap(tau[bound - 1], tau[index]);
+        }
+    }
+    permutation.attr("setflags")(false);
+    return permutation;
+}
+
+std::string qwen_vocab_key_tag(const py::object& width, const py::object& key,
+                               const py::object& digest_hex) {
+    auto input = qwen_vocab_input(width, key, digest_hex, kQwenVocabTagDomain);
+    CleansedDigest tag;
+    detail::hmac_sha256(input.key, input.key_size, input.message.data(),
+                        input.message.size(), tag.digest);
+    constexpr char digits[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(2 * tag.digest.size());
+    for (const auto byte : tag.digest) {
+        hex.push_back(digits[byte >> 4U]);
+        hex.push_back(digits[byte & 0x0FU]);
+    }
+    return hex;
+}
+
+template <typename Scalar>
+const Scalar* vocab_array_data(const py::array& array, const char* name, const char* dtype) {
+    if (!array.dtype().is(py::dtype::of<Scalar>())) {
+        throw py::type_error(std::string(name) + " must have native-endian " + dtype + " dtype");
+    }
+    if ((array.flags() & py::array::c_style) == 0) {
+        throw py::value_error(std::string(name) + " must be C-contiguous");
+    }
+    const auto* data = static_cast<const Scalar*>(array.data());
+    if (array.size() != 0 && reinterpret_cast<std::uintptr_t>(data) % alignof(Scalar) != 0) {
+        throw py::value_error(std::string(name) + " must be aligned for " + dtype);
+    }
+    return data;
+}
+
+class QwenVocabularyLayout {
+public:
+    QwenVocabularyLayout(const py::array& map, const py::object& vocab_size) {
+        const auto width = uint64_arg(vocab_size, "vocab_size");
+        if (width == 0 || width > kMaxWidth) {
+            throw py::value_error("vocab_size must be between 1 and 1048576");
+        }
+        const auto* input = vocab_array_data<std::int64_t>(map, "vocabulary map", "int64");
+        if (map.ndim() != 1 || map.shape(0) != static_cast<py::ssize_t>(width)) {
+            throw py::value_error("vocabulary map must be one-dimensional with vocab_size entries");
+        }
+        logical_to_physical_.resize(static_cast<std::size_t>(width));
+        std::vector<bool> seen(logical_to_physical_.size());
+        for (std::size_t i = 0; i < logical_to_physical_.size(); ++i) {
+            const auto row = input[i];
+            if (row < 0 || static_cast<std::uint64_t>(row) >= width || seen[static_cast<std::size_t>(row)]) {
+                throw py::value_error("vocabulary map must be a bijection of physical rows");
+            }
+            seen[static_cast<std::size_t>(row)] = true;
+            logical_to_physical_[i] = static_cast<std::uint32_t>(row);
+        }
+    }
+
+    py::array_t<std::int64_t> map_ids(const py::array& logical_ids) const {
+        const auto* input = vocab_array_data<std::int64_t>(logical_ids, "logical IDs", "int64");
+        if (logical_ids.ndim() != 1) {
+            throw py::value_error("logical IDs must be one-dimensional");
+        }
+        py::array_t<std::int64_t> result(logical_ids.shape(0));
+        auto* output = result.mutable_data();
+        for (py::ssize_t i = 0; i < logical_ids.shape(0); ++i) {
+            const auto id = input[i];
+            if (id < 0 || static_cast<std::uint64_t>(id) >= logical_to_physical_.size()) {
+                throw py::value_error("logical ID is outside the vocabulary");
+            }
+            output[i] = logical_to_physical_[static_cast<std::size_t>(id)];
+        }
+        return result;
+    }
+
+    py::array_t<float> restore_logits(const py::array& physical_logits) const {
+        const auto* input = vocab_array_data<float>(physical_logits, "physical logits", "float32");
+        const auto width = logical_to_physical_.size();
+        if (physical_logits.ndim() != 2 || physical_logits.shape(1) != static_cast<py::ssize_t>(width)) {
+            throw py::value_error("physical logits must have shape [rows, vocab_size]");
+        }
+        const auto rows = static_cast<std::size_t>(physical_logits.shape(0));
+        py::array_t<float> result({physical_logits.shape(0), static_cast<py::ssize_t>(width)});
+        auto* output = result.mutable_data();
+        {
+            // Callers must not mutate the source array while the copy runs.
+            py::gil_scoped_release release;
+            for (std::size_t row = 0; row < rows; ++row) {
+                for (std::size_t id = 0; id < width; ++id) {
+                    output[row * width + id] = input[row * width + logical_to_physical_[id]];
+                }
+            }
+        }
+        return result;
+    }
+
+private:
+    // The verified map is copied once and never exposed as a Python object.
+    // This is a layout transform, not an isolation boundary.
+    std::vector<std::uint32_t> logical_to_physical_;
+};
+
 } // namespace
 
 NativeInputBasisView input_basis_view(py::handle basis) {
@@ -258,6 +458,18 @@ void bind_basis(py::module_& module) {
     module.def("apply_input_basis", &apply_input_basis, py::arg("x").noconvert(),
                py::arg("key_bytes"), py::arg("source_digest_hex"), py::arg("slot"),
                "Apply the same deterministic input basis to a weight or activation array.");
+    py::class_<QwenVocabularyLayout>(module, "_Qwen2VocabularyLayout",
+        "Private, immutable CPU vocabulary row layout.")
+        .def(py::init<const py::array&, const py::object&>(),
+             py::arg("map").noconvert(), py::arg("vocab_size"))
+        .def("map_ids", &QwenVocabularyLayout::map_ids, py::arg("logical_ids").noconvert())
+        .def("restore_logits", &QwenVocabularyLayout::restore_logits, py::arg("physical_logits").noconvert());
+    module.def("_qwen2_vocab_permutation", &qwen_vocab_permutation,
+               py::arg("vocab_size"), py::arg("key_bytes"), py::arg("source_digest_hex"),
+               "Derive a deterministic logical-to-physical vocabulary row layout.");
+    module.def("_qwen2_vocab_key_tag", &qwen_vocab_key_tag,
+               py::arg("vocab_size"), py::arg("key_bytes"), py::arg("source_digest_hex"),
+               "Derive a layout key confirmation tag for trusted bundle metadata.");
 }
 
 } // namespace shieldtorch

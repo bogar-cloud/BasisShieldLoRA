@@ -13,7 +13,9 @@ from shieldtorch.arena import ArenaManifest, ArenaTensor
 from shieldtorch.bundle import BundleGate, BundleState
 from shieldtorch.manifest import BundleManifest
 from shieldtorch.native_model import NativeCausalLM, NativeModelConfigError
-from shieldtorch.qwen2_config import QWEN2_PROFILE, parse_qwen2_config, validate_qwen2_arena
+from shieldtorch.qwen2_config import (
+    QWEN2_PROFILE, QWEN2_VOCAB_LAYOUT, parse_qwen2_config, validate_qwen2_arena,
+)
 
 
 def _graph():
@@ -61,6 +63,35 @@ def test_qwen_schema_round_trip(eos):
     assert config is not graph
     assert type(config["rope_theta"]) is float
     validate_qwen2_arena(config, _index(shapes, bases=(graph["lm_head_slot"],)))
+
+
+def _layout():
+    return {
+        "algorithm": QWEN2_VOCAB_LAYOUT,
+        "source_manifest_sha256": "1a" * 32,
+        "key_tag": "2b" * 32,
+    }
+
+
+def test_qwen_schema_keeps_a_private_copy_of_vocab_layout():
+    graph, _ = _graph()
+    graph["vocab_layout"] = _layout()
+    config = qwen2_config.validate_qwen2_config(graph)
+    assert config["vocab_layout"] == graph["vocab_layout"]
+    assert config["vocab_layout"] is not graph["vocab_layout"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, [], {}, {**_layout(), "algorithm": "unspecified"}, {**_layout(), "extra": False},
+     {**_layout(), "source_manifest_sha256": "A1" * 32}, {**_layout(), "key_tag": "0" * 63},
+     {**_layout(), "key_tag": 13}],
+)
+def test_qwen_schema_rejects_malformed_vocab_layout(value):
+    graph, _ = _graph()
+    graph["vocab_layout"] = value
+    with pytest.raises(NativeModelConfigError, match="vocab_layout"):
+        parse_qwen2_config(json.dumps(graph).encode())
 
 
 @pytest.mark.parametrize(
@@ -164,6 +195,30 @@ def test_qwen_incompatible_arena_does_not_publish_ready(tmp_path, monkeypatch):
     monkeypatch.setattr(qwen2_config.NativeRuntime, "from_bundle", staticmethod(bind))
     with pytest.raises(NativeModelConfigError, match="missing tensor slot"):
         gate.initialize(NativeCausalLM.from_pretrained)
+    assert gate.state is BundleState.FAILED
+
+
+@pytest.mark.parametrize(
+    ("key", "message"),
+    [(None, "explicit operator key"), (b"short", "32 to 4096 bytes"), (bytes(32), "does not match")],
+)
+def test_qwen_mismatched_vocab_config_cannot_bind_arena(tmp_path, monkeypatch, key, message):
+    from shieldtorch import _core
+
+    graph, _ = _graph()
+    graph["vocab_layout"] = _layout()
+    gate = _verified_config_gate(tmp_path, graph)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("layout configuration must match before deriving rows or binding the arena")
+
+    monkeypatch.setattr(qwen2_config.NativeRuntime, "from_bundle", staticmethod(forbidden))
+    monkeypatch.setattr(_core, "_qwen2_vocab_permutation", forbidden, raising=False)
+    # Keep these sequencing tests independent of the C++ layout helper
+    # known-answer and real-arena tests.
+    monkeypatch.setattr(_core, "_qwen2_vocab_key_tag", lambda *args: "0" * 64, raising=False)
+    with pytest.raises(NativeModelConfigError, match=message):
+        gate.initialize(lambda bundle: NativeCausalLM.from_pretrained(bundle, key=key))
     assert gate.state is BundleState.FAILED
 
 

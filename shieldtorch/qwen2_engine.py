@@ -20,6 +20,18 @@ _MAX_LOGIT_ELEMENTS = 1 << 27
 _PROJECTIONS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
 
 
+def _prefill_order(steps: int, seed: int | None) -> np.ndarray | None:
+    """Return physical rows' original positions for this opt-in session."""
+    if seed is None:
+        return None
+    if type(seed) is not int or not 0 <= seed < 2**64:
+        raise ValueError("prefill_seed must be None or an unsigned 64-bit integer")
+    # This is a layout permutation, not a cryptographic operation. A local
+    # generator keeps sessions independent of other NumPy users.
+    rng = np.random.Generator(np.random.PCG64(seed))
+    return rng.permutation(np.arange(steps, dtype=np.int64))
+
+
 @dataclass(frozen=True)
 class Qwen2Output:
     """Full causal logits with dimensions [batch=1, tokens, vocabulary]."""
@@ -43,11 +55,13 @@ class _Block:
 class Qwen2CausalLM:
     """Native greedy Qwen2 profile using integer token IDs (batch size one)."""
 
-    def __init__(self, runtime: NativeRuntime, config: dict):
+    def __init__(self, runtime: NativeRuntime, config: dict, *, _vocab_map: np.ndarray | None = None):
         config = validate_qwen2_config(config)
         validate_qwen2_arena(config, runtime.manifest)
         self._runtime = runtime
         self._vocab = config["vocab_size"]
+        if ("vocab_layout" in config) != (_vocab_map is not None):
+            raise ValueError("vocab_layout requires a verified vocabulary mapping")
         self._heads = config["num_attention_heads"]
         self._kv_heads = config["num_key_value_heads"]
         self._hidden = config["hidden_size"]
@@ -65,9 +79,14 @@ class Qwen2CausalLM:
                     slots.add(spec["weight_slot"])
                     if spec["bias_slot"] is not None:
                         slots.add(spec["bias_slot"])
-            self._cuda_model = runtime._bind_cuda_qwen2(config, slots)
+            self._cuda_model = runtime._bind_cuda_qwen2(config, slots, _vocab_map)
             return
 
+        # The private CPU layout owns its map in C++. The CUDA owner keeps
+        # its own device-side layout, and unpermuted bundles skip both.
+        self._vocab_layout = (
+            None if _vocab_map is None else _core._Qwen2VocabularyLayout(_vocab_map, self._vocab)
+        )
         eps = config["rms_norm_eps"]
 
         def projection(layer: dict, name: str) -> Linear:
@@ -91,6 +110,21 @@ class Qwen2CausalLM:
     def device(self) -> str:
         """Device selected for the complete Qwen2 graph and its KV cache."""
         return self._runtime.device
+
+    @property
+    def vocab_size(self) -> int:
+        """Size of the public, logical vocabulary."""
+        return self._vocab
+
+    @property
+    def max_position_embeddings(self) -> int:
+        """Maximum logical sequence length defined by the verified graph."""
+        return self._positions
+
+    @property
+    def eos_token_ids(self) -> tuple[int, ...]:
+        """Distinct logical EOS IDs declared by the verified graph."""
+        return self._eos
 
     def _normalize_eos(self, value) -> tuple[int, ...]:
         if value is None:
@@ -137,47 +171,76 @@ class Qwen2CausalLM:
             len(self._layers), capacity, self._kv_heads, self._head_dim
         )
 
-    def _step(self, tokens: np.ndarray, cache, context, *, last_only: bool) -> np.ndarray:
+    def _step(
+        self, tokens: np.ndarray, cache, context, *, last_only: bool,
+        key_positions: np.ndarray | None = None,
+    ) -> np.ndarray:
         steps = tokens.size
         start = context.step
+        if key_positions is None:
+            row_positions = None
+        else:
+            row_positions = key_positions[start : start + steps]
+            if start == 0:
+                # Only prefill rows are shuffled. Decode appends in physical
+                # tail order, which equals original position after the prefix.
+                tokens = tokens[row_positions]
+        if self._vocab_layout is not None:
+            tokens = self._vocab_layout.map_ids(tokens)
         state = np.ascontiguousarray(self._embedding[tokens], dtype=_FP32)
         for i, block in enumerate(self._layers):
             normalized = block.input_norm(state)
-            q = _core.qwen2_rope(
-                block.q(normalized).reshape(steps, self._heads, self._head_dim),
-                start, self._theta,
-            )
-            k = _core.qwen2_rope(
-                block.k(normalized).reshape(steps, self._kv_heads, self._head_dim),
-                start, self._theta,
-            )
+            q = block.q(normalized).reshape(steps, self._heads, self._head_dim)
+            k = block.k(normalized).reshape(steps, self._kv_heads, self._head_dim)
+            if row_positions is None:
+                q = _core.qwen2_rope(q, start, self._theta)
+                k = _core.qwen2_rope(k, start, self._theta)
+            else:
+                q = _core.qwen2_rope_positions(q, row_positions, self._theta)
+                k = _core.qwen2_rope_positions(k, row_positions, self._theta)
             v = block.v(normalized).reshape(steps, self._kv_heads, self._head_dim)
             all_k, all_v = cache.append(i, start, k, v)
-            mixed = _core.qwen2_gqa(q, all_k, all_v, start)
+            if row_positions is None:
+                mixed = _core.qwen2_gqa(q, all_k, all_v, start)
+            else:
+                mixed = _core.qwen2_gqa_positions(
+                    q, all_k, all_v, row_positions, key_positions[: start + steps],
+                )
             state += block.o(mixed.reshape(steps, self._hidden))
             normalized = block.post_norm(state)
             state += block.down(_core.qwen2_swiglu(block.gate(normalized), block.up(normalized)))
 
-        final_state = state[-1:] if last_only else state
+        if row_positions is None:
+            final_state = state[-1:] if last_only else state
+        elif last_only:
+            row = int(np.argmax(row_positions))
+            final_state = state[row : row + 1]
+        else:
+            final_state = state[np.argsort(row_positions)]
         logits = self._head(self._norm(final_state))
         if not np.isfinite(logits).all():
             raise ValueError("Qwen2 forward produced non-finite logits")
+        if self._vocab_layout is not None:
+            # Keep public columns in logical order, including for CPU greedy
+            # selection (ties must favor the lowest original vocabulary ID).
+            logits = self._vocab_layout.restore_logits(logits)
         return logits
 
-    def forward(self, input_ids) -> Qwen2Output:
-        """Compute logits for all positions with a fresh causal cache."""
+    def forward(self, input_ids, *, prefill_seed: int | None = None) -> Qwen2Output:
+        """Compute logical-order logits; optionally shuffle physical prefill rows."""
         ids = self._input(input_ids)
         if ids.size * self._vocab > _MAX_LOGIT_ELEMENTS:
             raise ValueError("Qwen2 forward would allocate too many logit elements")
+        order = _prefill_order(ids.size, prefill_seed)
         if self._cuda_model is not None:
-            logits = self._cuda_model.forward(ids)
+            logits = self._cuda_model.forward(ids) if order is None else self._cuda_model.forward(ids, order)
         else:
             context = _core.TokenStepContext()
-            logits = self._step(ids, self._cache(ids.size), context, last_only=False)
+            logits = self._step(ids, self._cache(ids.size), context, last_only=False, key_positions=order)
         return Qwen2Output(logits[None, :, :])
 
-    def __call__(self, input_ids) -> Qwen2Output:
-        return self.forward(input_ids)
+    def __call__(self, input_ids, *, prefill_seed: int | None = None) -> Qwen2Output:
+        return self.forward(input_ids, prefill_seed=prefill_seed)
 
     def generate(
         self,
@@ -186,6 +249,7 @@ class Qwen2CausalLM:
         max_new_tokens: int = 1,
         do_sample: bool = False,
         eos_token_id=_DEFAULT_EOS,
+        prefill_seed: int | None = None,
     ) -> np.ndarray:
         """Return [1, tokens] using one prefill and subsequent cached greedy steps."""
         ids = self._input(input_ids)
@@ -196,18 +260,28 @@ class Qwen2CausalLM:
         if ids.size + max_new_tokens > self._positions:
             raise ValueError("generation would exceed max_position_embeddings")
         eos = self._eos if eos_token_id is _DEFAULT_EOS else self._normalize_eos(eos_token_id)
+        order = _prefill_order(ids.size, prefill_seed)
         if max_new_tokens == 0:
             return ids.reshape(1, -1)
         if self._cuda_model is not None:
-            return self._cuda_model.generate(ids, max_new_tokens, eos)
+            if order is None:
+                return self._cuda_model.generate(ids, max_new_tokens, eos)
+            return self._cuda_model.generate(ids, max_new_tokens, eos, order)
 
         # The last prediction is returned but need not itself enter the KV cache.
-        cache = self._cache(ids.size + max_new_tokens - 1)
+        capacity = ids.size + max_new_tokens - 1
+        cache = self._cache(capacity)
         context = _core.TokenStepContext()
+        key_positions = None
+        if order is not None:
+            key_positions = np.arange(capacity, dtype=np.int64)
+            key_positions[:ids.size] = order
 
         def last_logits(tokens: np.ndarray) -> np.ndarray:
             nonlocal context
-            logits = self._step(tokens, cache, context, last_only=True)[0]
+            logits = self._step(
+                tokens, cache, context, last_only=True, key_positions=key_positions,
+            )[0]
             context = context.advance(tokens.size)
             return logits
 

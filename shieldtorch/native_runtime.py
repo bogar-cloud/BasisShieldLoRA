@@ -303,7 +303,7 @@ class NativeRuntime:
             raise ValueError("cayley-v1 slots must be used as native linear weights")
         return self._arena.tensor(slot)
 
-    def _bind_cuda_qwen2(self, config: dict, slots: set[int]) -> Any:
+    def _bind_cuda_qwen2(self, config: dict, slots: set[int], vocab_map: np.ndarray | None = None) -> Any:
         """Bind validated graph slots and their existing bases as one CUDA owner."""
         index = self._cuda_index
         if index is None:
@@ -315,7 +315,9 @@ class NativeRuntime:
         # exact arena views, not widened copies, so native upload retains dtype.
         weights = {slot: self._arena.tensor(slot) for slot in sorted(slots)}
         bases = {slot: self._bases[slot] for slot in weights if slot in self._bases}
-        return constructor(config, weights, index, bases)
+        if vocab_map is None:
+            return constructor(config, weights, index, bases)
+        return constructor(config, weights, index, bases, vocab_map)
 
     def linear(self, weight_slot: int, bias_slot: int | None = None) -> Linear:
         self._manifest.tensor_entry(weight_slot)

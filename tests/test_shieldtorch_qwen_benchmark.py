@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -137,3 +139,118 @@ def test_benchmark_cli_rejects_invalid_ids_without_loading_native_code():
     )
     assert result.returncode == 2
     assert "nonnegative int64 token IDs" in result.stderr
+
+
+@pytest.fixture
+def benchmark_cli_inputs(tmp_path):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    bundle = tmp_path / "bundle"
+    for path in (baseline, candidate, bundle):
+        path.mkdir()
+    manifest = tmp_path / "trusted.json"
+    manifest.write_bytes(b'{"profile": "plain"}')
+    argv = [
+        str(bench.__file__), "--baseline-checkout", str(baseline), "--candidate-checkout", str(candidate),
+        "--bundle", str(bundle), "--trusted-manifest", str(manifest), "--input-ids", "[42,9]",
+        "--device", "cpu",
+    ]
+    return argv, baseline, candidate, bundle, manifest
+
+
+@pytest.mark.parametrize("seed", [0, (1 << 64) - 1])
+def test_candidate_layout_options_route_only_to_candidate_worker(
+    monkeypatch, tmp_path, capsys, benchmark_cli_inputs, seed,
+):
+    argv, baseline, candidate, bundle, manifest = benchmark_cli_inputs
+    keyed_bundle = tmp_path / "keyed bundle"
+    keyed_bundle.mkdir()
+    keyed_manifest = tmp_path / "trusted-keyed.json"
+    keyed_manifest.write_bytes(b'{"profile": "keyed"}')
+    key = tmp_path / "private test key"
+    test_key_bytes = b"fictional-layout-test-key-00000000"
+    key.write_bytes(test_key_bytes)
+    key.chmod(0o600)
+    monkeypatch.setattr(sys, "argv", [
+        *argv, "--candidate-bundle", str(keyed_bundle),
+        "--candidate-trusted-manifest", str(keyed_manifest), "--candidate-key-file", str(key),
+        "--candidate-prefill-seed", str(seed),
+    ])
+    calls = []
+
+    def fake_run(spec, checkout, gpu, interval_ms):
+        calls.append((spec.copy(), checkout))
+        return {"new_token_ids": [7, 4], "generation_median_s": 1.0}
+
+    monkeypatch.setattr(bench, "_run", fake_run)
+    assert bench.main() == 0
+    (baseline_spec, baseline_checkout), (candidate_spec, candidate_checkout) = calls
+    baseline_digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    candidate_digest = hashlib.sha256(keyed_manifest.read_bytes()).hexdigest()
+    assert baseline_checkout == baseline.resolve()
+    assert candidate_checkout == candidate.resolve()
+    assert baseline_spec["bundle"] == str(bundle.resolve())
+    assert baseline_spec["trusted_manifest"] == str(manifest.resolve())
+    assert baseline_spec["manifest_sha256"] == baseline_digest
+    assert "key_file" not in baseline_spec
+    assert "prefill_seed" not in baseline_spec
+    assert candidate_spec == {
+        **baseline_spec, "bundle": str(keyed_bundle.resolve()), "trusted_manifest": str(keyed_manifest.resolve()),
+        "manifest_sha256": candidate_digest, "key_file": os.path.abspath(key), "prefill_seed": seed,
+    }
+
+    stdout, stderr = capsys.readouterr()
+    report = json.loads(stdout)
+    assert report["manifest_sha256"] == baseline_digest != candidate_digest
+    assert report["candidate_manifest_sha256"] == candidate_digest
+    assert report["candidate_prefill_layout"] is True
+    assert report["comparison"]["same_new_token_ids"] is True
+    for private_value in (str(key), key.name, test_key_bytes.decode("ascii")):
+        assert private_value not in stdout
+        assert private_value not in stderr
+
+
+def test_candidate_defaults_reuse_baseline_inputs(monkeypatch, capsys, benchmark_cli_inputs):
+    argv, *_ = benchmark_cli_inputs
+    monkeypatch.setattr(sys, "argv", argv)
+    calls = []
+
+    def fake_run(spec, checkout, gpu, interval_ms):
+        calls.append(spec.copy())
+        return {"new_token_ids": [7, 4], "generation_median_s": 1.0}
+
+    monkeypatch.setattr(bench, "_run", fake_run)
+    assert bench.main() == 0
+    baseline_spec, candidate_spec = calls
+    assert baseline_spec == candidate_spec
+    report = json.loads(capsys.readouterr().out)
+    assert report["manifest_sha256"] == report["candidate_manifest_sha256"]
+    assert report["candidate_prefill_layout"] is False
+
+
+@pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        (["--candidate-bundle", "candidate-bundle"], "required together"),
+        (["--candidate-trusted-manifest", "candidate-manifest.json"], "required together"),
+        (["--candidate-prefill-seed", "-1"], "expected an unsigned 64-bit integer"),
+        (["--candidate-prefill-seed", str(1 << 64)], "expected an unsigned 64-bit integer"),
+        (["--candidate-prefill-seed", "1.5"], "expected an unsigned 64-bit integer"),
+    ],
+)
+def test_invalid_candidate_layout_options_fail_before_workers(
+    monkeypatch, capsys, benchmark_cli_inputs, options, error,
+):
+    argv, *_ = benchmark_cli_inputs
+    monkeypatch.setattr(sys, "argv", [*argv, *options])
+
+    def unexpected_worker(*args, **kwargs):
+        pytest.fail("invalid options should not start a benchmark worker")
+
+    monkeypatch.setattr(bench, "_run", unexpected_worker)
+    with pytest.raises(SystemExit) as exc:
+        bench.main()
+    assert exc.value.code == 2
+    stdout, stderr = capsys.readouterr()
+    assert not stdout
+    assert error in stderr

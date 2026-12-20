@@ -329,14 +329,16 @@ python -m shieldtorch.run_qwen2 "$BUNDLE_DIR" --trusted-manifest "$TRUSTED_MANIF
 ```
 
 The four output files are `weights.shield`, `arena.json`,
-`native_config.json` and `bundle_manifest.json`. The CLI prints both the
-complete sequence (`token_ids`) and just the generated IDs (`new_token_ids`).
+`native_config.json` and `bundle_manifest.json`. With operator-trusted
+`--input-ids`, the CLI prints the complete sequence (`token_ids`) and the
+generated IDs (`new_token_ids`).
 It checks the bundle against the explicitly supplied manifest before
 loading the model. In deployment, provision the manifest separately
 through a trusted channel or use the signed-manifest API above. Never
 infer trust in an independently supplied bundle from a neighboring JSON
-file. The CLI works on integer IDs, so it does not parse or enforce text
-role boundaries.
+file. The CLI works on integer IDs. Treat `--input-ids` as an already
+framed, operator-trusted prompt; it does not run role checks. For untrusted
+payloads, use the [token-ID role boundary](#token-id-role-boundary) below.
 
 For a CPU-only build, omit `CUDA_HOME` and use
 `SHIELDTORCH_CUDA=0 python setup.py build_ext --inplace --force`, then
@@ -388,6 +390,117 @@ PY
 The tokenizer file is read separately from the packed arena and must be
 trusted as part of the original snapshot. The guard checks text structure;
 it does not authenticate the supplied system text or assess user intent.
+
+### Token-ID role boundary
+
+For serving, tokenize the system instructions and user payload **separately**,
+without adding special tokens or interpreting either field as chat markup.
+The application is the only source of system IDs and the
+`TokenRoleTemplate`; do not accept either from the user. The template is a
+JSON object with these fields:
+
+| Field | Operator-supplied value |
+|---|---|
+| `vocab_size` | Exact Qwen2 model vocabulary size |
+| `system_prefix` | Token IDs opening the system turn |
+| `system_to_user` | Token IDs closing the system turn and opening the user turn |
+| `user_to_assistant` | Token IDs closing the user turn and opening the assistant turn |
+| `reserved_ids` | All special and structural IDs for the trusted tokenizer/model, including every EOS ID |
+
+Build the framing ID sequences offline from the model's trusted chat
+template and the matching tokenizer. Include all special-token entries
+from the trusted tokenizer metadata and model configuration, and any
+other configured structural IDs, not just those in the three framing
+sequences. For example, inventory the entries marked `special` in the
+Qwen tokenizer's `added_tokens` and check its configured BOS, EOS and PAD
+IDs. Each framing sequence must contain at least one configured reserved
+ID. Pin the tokenizer and template together; matching vocabulary sizes
+alone do not establish that the models and templates correspond.
+
+`RoleBoundaryGuard.build_token_ids(system_ids, user_ids, template=...,
+policy=..., max_tokens=...)` returns one prompt in the tokenizer's original
+ID space, assembled in native code. `reject` refuses user payloads containing
+configured reserved IDs; `strip` removes only those IDs and preserves all
+other tokens in order. Invalid IDs and reserved IDs in the system payload
+are rejected in either mode. Pass the resulting IDs directly to generation,
+without decoding or retokenizing the assembled prompt. The CLI reserves
+space for generation when enforcing the context limit:
+
+```bash
+python -m shieldtorch.run_qwen2 "$BUNDLE_DIR" --trusted-manifest "$TRUSTED_MANIFEST" \
+  --device cuda:0 --trusted-role-template "$TRUSTED_ROLE_TEMPLATE" \
+  --system-ids "$SYSTEM_IDS_JSON" --user-ids "$USER_IDS_JSON" \
+  --role-policy reject --max-new-tokens 8
+```
+
+`SYSTEM_IDS_JSON` and `USER_IDS_JSON` are separately encoded flat JSON
+integer arrays. With `--user-ids`, CLI output includes only `new_token_ids`;
+it does not echo the assembled prompt or system IDs. The guard enforces
+the configured boundary at the token-ID
+level; it does not authenticate the supplied system content or make an
+unmodified model ignore instructions in user text. It is not a
+prompt-injection guarantee or an implementation of the training in
+[StruQ](https://www.usenix.org/conference/usenixsecurity25/presentation/chen-sizhe)
+or [SecAlign](https://arxiv.org/abs/2410.05451).
+
+### Optional Qwen2 vocabulary and prefill layouts
+
+The vocabulary layout `τ` moves the physical FP16 or FP32 rows of the
+embedding and LM head while retaining the public tokenizer vocabulary.
+Tied weights keep a single shared tensor slot. Keep an independently
+trusted, complete manifest of the staged **source** files, including all
+weight shards and the relevant model/tokenizer metadata. Verify it and
+hash its canonical `BundleManifest.to_bytes()` encoding, not the output
+bundle manifest. The packer uses the supplied lowercase digest as a
+layout input; it does not authenticate the source on the operator's behalf.
+
+Use a high-entropy private raw key file (32–4,096 bytes, owned by the
+operator with mode `0600` on POSIX). Keep it outside both the source and
+output bundles. The same key is required to load the keyed bundle; a
+missing or wrong key is rejected. If using the optional projection basis
+as well, both layouts must use the same operator key.
+
+```bash
+SOURCE_SHA256=$(python - "$PACK_SOURCE" "$TRUSTED_SOURCE_MANIFEST" <<'PYCODE'
+import hashlib
+import sys
+from pathlib import Path
+from shieldtorch.manifest import BundleManifest
+
+snapshot, trusted = map(Path, sys.argv[1:])
+manifest = BundleManifest.from_bytes(trusted.read_bytes())
+manifest.verify(snapshot)
+print(hashlib.sha256(manifest.to_bytes()).hexdigest())
+PYCODE
+) || exit 1
+python scripts/pack_weights.py qwen2 "$PACK_SOURCE" --output "$KEYED_BUNDLE" \
+  --dtype float16 --vocab-key-file "$VOCAB_KEY_FILE" --vocab-source-sha256 "$SOURCE_SHA256"
+```
+
+Use a separately trusted manifest for the keyed output just as for the
+plain bundle. Choose `--dtype float32` when FP32 storage is needed. The
+bundle records layout metadata and a key-confirmation tag, not the key.
+Row permutation is a storage layout, **not encryption or memory
+confidentiality**.
+
+An optional `--prefill-seed` (an unsigned 64-bit integer) selects a
+deterministic per-call layout `π` on CPU or CUDA. In prefill, prompt and
+KV rows can move, but RoPE uses the original position, and attention
+excludes keys whose original position is later than the query's. Decode
+continues from the unchanged logical prefix. Public input/output token IDs,
+logit columns and prompt positions remain in their original order. Compare
+logits within numeric tolerance rather than assuming universal bitwise
+equality across precisions or backends. Omit the seed to keep default
+prefill ordering; previously packed plain bundles still work.
+
+```bash
+python -m shieldtorch.run_qwen2 "$KEYED_BUNDLE" --trusted-manifest "$TRUSTED_KEYED_MANIFEST" \
+  --device cuda:0 --key-file "$VOCAB_KEY_FILE" --prefill-seed 23982 \
+  --input-ids "$PROMPT_IDS_JSON_TEXT" --max-new-tokens 8
+```
+
+Here `PROMPT_IDS_JSON_TEXT` is an already framed, trusted prompt. The same
+key and seed flags can be combined with the guarded role path instead.
 
 ### Qwen2 native profile and limits
 
@@ -455,7 +568,7 @@ functional smoke test, not a throughput or production-load benchmark.
 
 The previous PyTorch benchmark measures a different path.
 
-### Matched GTX 1660 Ti benchmark
+### Historical matched GTX 1660 Ti benchmark: hybrid vs device-resident
 
 The hybrid and GPU-resident builds used the same Qwen2.5-1.5B-Instruct
 checkpoint, FP16 arena, and 26-token prompt from the text example above.
@@ -493,8 +606,10 @@ SHA-256 provenance for these measurements:
 
 ### Reproduce a before/after CUDA comparison
 
-Build the previous hybrid revision (`1b613e0340996bc3532c9e96ae46b161a20ed065`)
-and this revision in separate checkouts using the same Python environment,
+To reproduce the historical hybrid comparison, use the hybrid revision
+(`1b613e0340996bc3532c9e96ae46b161a20ed065`) and the earlier device-resident
+revision (`5bfdec62da3bc0283193035f080ab9f21ae60393`), in separate checkouts.
+Use the same Python environment,
 CUDA toolkit and `SHIELDTORCH_CUDA_ARCH=75`. Reuse the **same** local
 FP16 bundle and separately trusted manifest for both builds. Save the
 `Prompt IDs` printed by the text example as a flat JSON array in
@@ -527,3 +642,82 @@ To run the tiny-model acceptance tests and fail if CUDA is unavailable:
 SHIELDTORCH_REQUIRE_NATIVE=1 SHIELDTORCH_REQUIRE_CUDA=1 \
   python -m pytest -q tests/test_shieldtorch_qwen_cuda.py
 ```
+
+### Compare the optional layouts with a plain CUDA baseline
+
+Pack a plain and a keyed FP16 bundle from the same trusted model snapshot
+and supply each bundle with its own trusted manifest. Build the two
+checkouts with the same CUDA toolkit, flags, and Python environment. Use
+`5bfdec62da3bc0283193035f080ab9f21ae60393` for the plain device-resident
+baseline, not the hybrid revision. Start with the same flat JSON token
+array for both runs; the benchmark does not include tokenizer or role
+assembly time.
+
+```bash
+python scripts/benchmark_native_qwen2.py \
+  --baseline-checkout "$BASELINE_CHECKOUT" --candidate-checkout "$PWD" \
+  --bundle "$BUNDLE_DIR" --trusted-manifest "$TRUSTED_MANIFEST" \
+  --candidate-bundle "$KEYED_BUNDLE" --candidate-trusted-manifest "$TRUSTED_KEYED_MANIFEST" \
+  --candidate-key-file "$VOCAB_KEY_FILE" --candidate-prefill-seed 23982 \
+  --input-ids-file "$PROMPT_IDS_JSON" --gpu 0 --ignore-eos --max-new-tokens 16 \
+  --warmup 1 --repeats 5
+```
+
+Compare the two sets of generated token IDs as well as end-to-end time,
+tokens/s and sampled peak VRAM. The fixed-token run continues after EOS
+so both builds do the same amount of work; EOS is still honored in normal
+generation. The report includes each trusted manifest's digest but not
+the key file or its contents.
+
+### Matched GTX 1660 Ti results: plain CUDA vs optional layouts
+
+This comparison used Qwen2.5-1.5B-Instruct snapshot
+`989aa7980e4cf806f80c7fef2b1adb7bc71aa306`. Both 3,087,428,608-byte
+FP16 arenas were packed from the same verified source files. The plain
+device-resident baseline was `5bfdec62da3bc0283193035f080ab9f21ae60393`;
+the candidate used the keyed vocabulary layout and prefill seed 23982.
+The native role assembly reproduced the same 26 input IDs for both runs.
+Each build ran one warmup and five timed calls with a fixed budget of
+16 generated tokens, ignoring EOS. Both used the device-resident CUDA
+path on the GTX 1660 Ti (`sm_75`, CUDA 13.4.92, driver 615.71.09,
+NumPy 2.5.5) with PyTorch and Transformers imports blocked.
+
+| Metric | Plain CUDA | Keyed vocabulary + shuffled prefill |
+|---|---:|---:|
+| Median generation time, including prefill | 0.504141 s | 0.505273 s |
+| End-to-end generation rate | 31.74 tokens/s | 31.67 tokens/s |
+| Sampled whole-device peak VRAM | 4,131 MiB | 4,134 MiB |
+| Starting VRAM | 837 MiB | 867 MiB |
+| Peak minus starting VRAM | 3,294 MiB | 3,267 MiB |
+| Verify/load, one sample | 32.107 s | 37.283 s |
+
+Generated IDs were identical:
+`[16,22,3039,220,16,24,374,220,18,17,18,13,151645,198,151643,33975]`.
+The short-run generation medians differed by about 1.1 ms. The
+whole-device peaks include the desktop; subtracting the starting value is
+not allocator accounting. This single-prompt smoke does not establish
+performance for longer contexts. The CPU Release and ASan/UBSan runs
+each passed 754 tests with 15 CUDA-only skips.
+
+SHA-256 provenance for the timed runs:
+
+- Trusted pre-pack source manifest: `9819aec28016ea4f23f7eb4aa388069cb4c35333fcdad6f3fe9848300f83f41a`
+- Plain bundle's trusted manifest: `c26b774f624d2c5c6fc07e1a4117d241af120b45ed1eeb8b86491ca56f230811`
+- Keyed bundle's trusted manifest: `e62ae6d8ca62ef8b84cf5d6923c34e3cc2d272baed15a879ba059fb51a57babf`
+- Plain timed native binary: `5a9ced353a82801bda391175a30df55f7db86ce5ab6b6fbaac5bd9be8b182882`
+- Keyed timed native binary: `7e493add2c3b8676ba600fe9dce515844d99f49e4ab53332b16b909abaab2b67`
+
+The timed candidate predates the final CPU-side C++ vocabulary-owner
+change. The CUDA translation units are identical, but the timed binary
+hash above is not a hash of the final candidate.
+
+The final native binary was built and tested separately on the GTX. The
+focused acceptance suite passed 61 checks, including 15 requiring
+CUDA. CUDA Compute Sanitizer memcheck passed three combined-layout
+and tie-break cases with zero reported errors. Its native binary SHA-256 was
+`24d1964ea6671a8af70f14ab42a0c46a20799d614bcec4806f69992eda273603`.
+The two packed graph configs matched apart from the keyed bundle's
+`vocab_layout` metadata, whose source digest matched the trusted
+pre-pack manifest. The baseline's tracked files matched its commit;
+the benchmark's dirty marker reflected only the untracked built
+extension.

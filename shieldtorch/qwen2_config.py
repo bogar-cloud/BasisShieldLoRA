@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hmac
+import re
 from pathlib import PurePosixPath
 from typing import Final
 
@@ -11,6 +13,7 @@ from .native_model import NativeModelConfigError, _parse_config_object, _slot
 from .native_runtime import NativeRuntime
 
 QWEN2_PROFILE: Final = "shieldtorch-qwen2-causal-v1"
+QWEN2_VOCAB_LAYOUT: Final = "hmac-sha256-fisher-yates-v1"
 _CONFIG_VERSION: Final = 1
 _MAX_WIDTH: Final = 131_072
 _MAX_VOCAB: Final = 1_048_576
@@ -31,7 +34,9 @@ _REQUIRED_FIELDS = frozenset(
         "rms_norm_eps", "embedding_slot", "norm_slot", "lm_head_slot", "layers",
     }
 )
-_OPTIONAL_FIELDS = frozenset({"eos_token_id"})
+_OPTIONAL_FIELDS = frozenset({"eos_token_id", "vocab_layout"})
+_VOCAB_LAYOUT_FIELDS = frozenset({"algorithm", "source_manifest_sha256", "key_tag"})
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def _size(value: object, label: str, maximum: int) -> int:
@@ -77,6 +82,17 @@ def _eos(value: object, vocab_size: int) -> int | list[int] | None:
     ):
         return list(value)
     raise NativeModelConfigError("eos_token_id must be null, a vocabulary token ID, or distinct token IDs")
+
+
+def _vocab_layout(value: object) -> dict[str, str]:
+    if type(value) is not dict or set(value) != _VOCAB_LAYOUT_FIELDS:
+        raise NativeModelConfigError("vocab_layout must have algorithm, source_manifest_sha256 and key_tag")
+    if type(value["algorithm"]) is not str or value["algorithm"] != QWEN2_VOCAB_LAYOUT:
+        raise NativeModelConfigError(f"unsupported vocab_layout algorithm; expected {QWEN2_VOCAB_LAYOUT!r}")
+    for field in ("source_manifest_sha256", "key_tag"):
+        if type(value[field]) is not str or _SHA256.fullmatch(value[field]) is None:
+            raise NativeModelConfigError(f"vocab_layout.{field} must be 64 lowercase hexadecimal characters")
+    return dict(value)
 
 
 def validate_qwen2_config(document: object) -> dict:
@@ -142,6 +158,8 @@ def validate_qwen2_config(document: object) -> dict:
     }
     if "eos_token_id" in document:
         config["eos_token_id"] = _eos(document["eos_token_id"], vocab)
+    if "vocab_layout" in document:
+        config["vocab_layout"] = _vocab_layout(document["vocab_layout"])
     return config
 
 
@@ -189,8 +207,27 @@ def load_qwen2(
 ):
     """Create the Qwen2 engine from an already verified local bundle."""
     config = validate_qwen2_config(document)
+    vocab_map = None
+    if (layout := config.get("vocab_layout")) is not None:
+        if key is None:
+            raise NativeModelConfigError("vocab_layout requires an explicit operator key")
+        if type(key) is not bytes:
+            raise TypeError("key must be bytes")
+        if not 32 <= len(key) <= 4096:
+            raise NativeModelConfigError("key must contain 32 to 4096 bytes")
+        from . import _core
+
+        args = (config["vocab_size"], key, layout["source_manifest_sha256"])
+        try:
+            derive_tag = _core._qwen2_vocab_key_tag
+            derive_map = _core._qwen2_vocab_permutation
+        except AttributeError as exc:
+            raise NativeModelConfigError("rebuild the native ShieldTorch extension for vocab_layout") from exc
+        if not hmac.compare_digest(derive_tag(*args), layout["key_tag"]):
+            raise NativeModelConfigError("vocab_layout key does not match the verified metadata")
+        vocab_map = derive_map(*args)
     runtime = NativeRuntime.from_bundle(bundle, config["arena_manifest"], key=key, device=device)
     validate_qwen2_arena(config, runtime.manifest)
     from .qwen2_engine import Qwen2CausalLM
 
-    return Qwen2CausalLM(runtime, config)
+    return Qwen2CausalLM(runtime, config, _vocab_map=vocab_map)

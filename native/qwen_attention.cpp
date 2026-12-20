@@ -1,3 +1,5 @@
+#include "shieldtorch/qwen_positions.hpp"
+
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 
@@ -71,8 +73,9 @@ double dot(const float* q, const float* k, std::size_t width) noexcept {
     return sum;
 }
 
-py::array_t<float> qwen2_gqa(const py::array& q, const py::array& k, const py::array& v,
-                              py::handle position_start) {
+py::array_t<float> apply_gqa(const py::array& q, const py::array& k, const py::array& v,
+                           py::handle position_start, const py::array* query_positions,
+                           const py::array* key_positions) {
     if (q.ndim() != 3 || k.ndim() != 3 || v.ndim() != 3) {
         throw py::value_error("expected q [query_tokens, query_heads, head_dim] and k/v [kv_tokens, kv_heads, head_dim]");
     }
@@ -91,11 +94,48 @@ py::array_t<float> qwen2_gqa(const py::array& q, const py::array& k, const py::a
     if (hq % hk != 0) {
         throw py::value_error("query_heads must be divisible by kv_heads");
     }
-    const auto start = position_start_value(position_start);
     const auto q_tokens = static_cast<std::size_t>(tq);
     const auto kv_tokens = static_cast<std::size_t>(tk);
-    if (start > kv_tokens || q_tokens > kv_tokens - start) {
-        throw py::value_error("q positions must be covered by the k/v prefix");
+    std::size_t start = 0, max_visible = 0;
+    std::vector<std::size_t> query_logical, key_physical;
+    if (query_positions) {
+        const auto* const query_data = detail::qwen_position_data(*query_positions, tq, "query_positions");
+        const auto* const key_data = detail::qwen_position_data(*key_positions, tk, "key_positions");
+        if (q_tokens > kv_tokens) {
+            throw py::value_error("query positions must be covered by the k/v prefix");
+        }
+        // The inverse index allows a stable, logical-order reduction without
+        // materializing ordered K/V tensors or a dense causal mask.
+        key_physical.assign(kv_tokens, kv_tokens);
+        for (std::size_t row = 0; row < kv_tokens; ++row) {
+            const auto position = key_data[row];
+            if (position < 0 || static_cast<std::uint64_t>(position) >= kv_tokens ||
+                key_physical[static_cast<std::size_t>(position)] != kv_tokens) {
+                throw py::value_error("key_positions must be a permutation of the k/v prefix positions");
+            }
+            key_physical[static_cast<std::size_t>(position)] = row;
+        }
+        std::vector<bool> seen_query(kv_tokens, false);
+        query_logical.reserve(q_tokens);
+        for (std::size_t row = 0; row < q_tokens; ++row) {
+            const auto position = query_data[row];
+            if (position < 0 || static_cast<std::uint64_t>(position) >= kv_tokens) {
+                throw py::value_error("query positions must be covered by the k/v prefix");
+            }
+            const auto logical = static_cast<std::size_t>(position);
+            if (seen_query[logical]) {
+                throw py::value_error("query_positions must be unique");
+            }
+            seen_query[logical] = true;
+            query_logical.push_back(logical);
+            max_visible = std::max(max_visible, logical + 1U);
+        }
+    } else {
+        start = position_start_value(position_start);
+        if (start > kv_tokens || q_tokens > kv_tokens - start) {
+            throw py::value_error("q positions must be covered by the k/v prefix");
+        }
+        max_visible = start + q_tokens;
     }
 
     const auto* const q_data = float32_data(q, "q");
@@ -116,21 +156,26 @@ py::array_t<float> qwen2_gqa(const py::array& q, const py::array& k, const py::a
     const auto scale = 1.0 / std::sqrt(static_cast<double>(head_width));
     // One score row, reused for all tokens and heads. Neither a dense causal
     // mask nor repeated K/V heads are materialized.
-    std::vector<double> scores(start + q_tokens);
+    std::vector<double> scores(max_visible);
     std::vector<double> weighted(head_width);
-    {
+    const auto attend = [&]<bool Positioned>() {
+        const auto physical_key = [&](std::size_t logical) {
+            if constexpr (Positioned) return key_physical[logical];
+            else return logical;
+        };
         // All array owners remain alive; callers must not mutate their inputs
         // concurrently. Exceptions are translated after the GIL is reacquired.
         py::gil_scoped_release release;
         for (std::size_t token = 0; token < q_tokens; ++token) {
-            const auto visible = start + token + 1;
+            const auto visible = (Positioned ? query_logical[token] : start + token) + 1;
             for (std::size_t head = 0; head < q_heads; ++head) {
                 const auto kv_offset = (head / group_size) * head_width;
                 const auto q_offset = token * q_stride + head * head_width;
                 const auto* const q_row = q_data + q_offset;
                 auto maximum = -std::numeric_limits<double>::infinity();
                 for (std::size_t i = 0; i < visible; ++i) {
-                    const auto score = scale * dot(q_row, k_data + i * kv_stride + kv_offset, head_width);
+                    const auto score = scale * dot(
+                        q_row, k_data + physical_key(i) * kv_stride + kv_offset, head_width);
                     if (!std::isfinite(score)) {
                         throw std::invalid_argument("attention scores must be finite");
                     }
@@ -143,7 +188,7 @@ py::array_t<float> qwen2_gqa(const py::array& q, const py::array& k, const py::a
                 for (std::size_t i = 0; i < visible; ++i) {
                     const auto weight = std::exp(scores[i] - maximum);
                     normalizer += weight;
-                    const auto* const v_row = v_data + i * kv_stride + kv_offset;
+                    const auto* const v_row = v_data + physical_key(i) * kv_stride + kv_offset;
                     for (std::size_t d = 0; d < head_width; ++d) {
                         weighted[d] += weight * static_cast<double>(v_row[d]);
                     }
@@ -158,8 +203,20 @@ py::array_t<float> qwen2_gqa(const py::array& q, const py::array& k, const py::a
                 }
             }
         }
-    }
+    };
+    if (query_positions) attend.template operator()<true>();
+    else attend.template operator()<false>();
     return out;
+}
+
+py::array_t<float> qwen2_gqa(const py::array& q, const py::array& k, const py::array& v,
+                              py::handle position_start) {
+    return apply_gqa(q, k, v, position_start, nullptr, nullptr);
+}
+
+py::array_t<float> qwen2_gqa_positions(const py::array& q, const py::array& k, const py::array& v,
+                                        const py::array& query_positions, const py::array& key_positions) {
+    return apply_gqa(q, k, v, py::handle{}, &query_positions, &key_positions);
 }
 
 }  // namespace
@@ -169,6 +226,11 @@ void bind_qwen_attention(py::module_& module) {
                py::arg("v").noconvert(), py::arg("position_start"),
                "CPU float32 grouped-query attention with a causal mask and absolute query positions. "
                "K/V cover a prefix beginning at token zero.");
+    module.def("qwen2_gqa_positions", &qwen2_gqa_positions, py::arg("q").noconvert(),
+               py::arg("k").noconvert(), py::arg("v").noconvert(),
+               py::arg("query_positions").noconvert(), py::arg("key_positions").noconvert(),
+               "CPU float32 causal GQA with one absolute int64 position per physical row. "
+               "K/V positions must cover a full prefix, in any physical order.");
 }
 
 }  // namespace shieldtorch
