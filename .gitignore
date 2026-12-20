@@ -37,3 +37,8 @@ _cpp_build/
 
 # Keep visual assets
 !assets/*.png
+
+# Local Command Center metadata and rotation
+/logs/telemetry.jsonl*
+/shieldtorch/_core*.so
+/shieldtorch/_core*.pyd

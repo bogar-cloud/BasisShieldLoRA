@@ -1,6 +1,8 @@
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 
+#include "include/shieldtorch/generation_timing.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -33,9 +35,11 @@ bool aligned(const py::array& array) {
     return reinterpret_cast<std::uintptr_t>(array.data()) % alignof(Scalar) == 0;
 }
 
-py::array_t<std::int64_t> greedy_decode(const py::array& prompt, py::handle budget_arg,
-                                        py::handle vocabulary_arg, const py::tuple& eos_ids,
-                                        const py::function& forward_step) {
+template <bool Profile = false>
+py::array_t<std::int64_t> greedy_decode_impl(const py::array& prompt, py::handle budget_arg,
+                                             py::handle vocabulary_arg, const py::tuple& eos_ids,
+                                             const py::function& forward_step, GenerationTiming* timing) {
+    if constexpr (Profile) timing->start = GenerationTiming::Clock::now();
     if (prompt.ndim() != 1 || prompt.shape(0) <= 0 || prompt.shape(0) > kMaxTokens ||
         !prompt.dtype().is(py::dtype::of<std::int64_t>()) ||
         (prompt.flags() & py::array::c_style) == 0 || !aligned<std::int64_t>(prompt)) {
@@ -60,6 +64,9 @@ py::array_t<std::int64_t> greedy_decode(const py::array& prompt, py::handle budg
     }
 
     auto query = prompt;
+    if constexpr (Profile) {
+        if (budget != 0) timing->prefill_start = GenerationTiming::Clock::now();
+    }
     for (std::int64_t i = 0; i < budget; ++i) {
         const auto output = forward_step(query);
         if (!py::isinstance<py::array>(output)) {
@@ -90,16 +97,36 @@ py::array_t<std::int64_t> greedy_decode(const py::array& prompt, py::handle budg
             throw py::value_error("forward_step returned non-finite logits");
         }
         tokens.push_back(best);
-        if (i + 1 == budget || std::binary_search(eos.begin(), eos.end(), best)) {
-            break;
+        const bool finished = i + 1 == budget || std::binary_search(eos.begin(), eos.end(), best);
+        if constexpr (Profile) {
+            if (i == 0 || finished) {
+                const auto selected = GenerationTiming::Clock::now();
+                if (i == 0) timing->first_token = selected;
+                if (finished) timing->last_token = selected;
+            }
         }
+        if (finished) break;
         py::array_t<std::int64_t> next(py::ssize_t{1});
         *next.mutable_data() = best;
         query = std::move(next);
     }
     py::array_t<std::int64_t> result({py::ssize_t{1}, static_cast<py::ssize_t>(tokens.size())});
     std::memcpy(result.mutable_data(), tokens.data(), tokens.size() * sizeof(std::int64_t));
+    if constexpr (Profile) timing->end = GenerationTiming::Clock::now();
     return result;
+}
+
+py::array_t<std::int64_t> greedy_decode(const py::array& prompt, py::handle budget,
+                                        py::handle vocabulary, const py::tuple& eos_ids,
+                                        const py::function& forward_step) {
+    return greedy_decode_impl(prompt, budget, vocabulary, eos_ids, forward_step, nullptr);
+}
+
+py::tuple greedy_decode_profiled(const py::array& prompt, py::handle budget, py::handle vocabulary,
+                                const py::tuple& eos_ids, const py::function& forward_step) {
+    GenerationTiming timing;
+    auto ids = greedy_decode_impl<true>(prompt, budget, vocabulary, eos_ids, forward_step, &timing);
+    return py::make_tuple(std::move(ids), timing.report());
 }
 
 }  // namespace
@@ -108,5 +135,8 @@ void bind_qwen_decode(py::module_& module) {
     module.def("qwen2_greedy_decode", &greedy_decode, py::arg("prompt").noconvert(),
                py::arg("max_new_tokens"), py::arg("vocab_size"), py::arg("eos_ids").noconvert(),
                py::arg("forward_step"), "Prefill once, then call a native forward step per generated token.");
+    module.def("qwen2_greedy_decode_profiled", &greedy_decode_profiled, py::arg("prompt").noconvert(),
+               py::arg("max_new_tokens"), py::arg("vocab_size"), py::arg("eos_ids").noconvert(),
+               py::arg("forward_step"), "Collect host-observed first and last token selection timings.");
 }
 }  // namespace shieldtorch

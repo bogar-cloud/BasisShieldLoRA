@@ -5,6 +5,7 @@
 #include <pybind11/pybind11.h>
 
 #include "include/shieldtorch/cuda_qwen2_kernels.hpp"
+#include "include/shieldtorch/generation_timing.hpp"
 #include "include/shieldtorch/input_basis_view.hpp"
 
 #include <algorithm>
@@ -21,6 +22,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace py = pybind11;
@@ -459,6 +461,22 @@ public:
 
     py::array_t<std::int64_t> generate(const py::array& input, py::handle budget_arg, const py::tuple& eos_ids,
                                       py::handle prefill_order) {
+        return generate_impl(input, budget_arg, eos_ids, prefill_order, nullptr);
+    }
+
+    py::tuple generate_profiled(const py::array& input, py::handle budget_arg, const py::tuple& eos_ids,
+                                py::handle prefill_order) {
+        GenerationTiming timing;
+        auto ids = generate_impl<true>(input, budget_arg, eos_ids, prefill_order, &timing);
+        return py::make_tuple(std::move(ids), timing.report());
+    }
+
+private:
+    template <bool Profile = false>
+    py::array_t<std::int64_t> generate_impl(const py::array& input, py::handle budget_arg,
+                                           const py::tuple& eos_ids, py::handle prefill_order,
+                                           GenerationTiming* timing) {
+        if constexpr (Profile) timing->start = GenerationTiming::Clock::now();
         auto ids = input_tokens(input);
         const auto rows = static_cast<int>(ids.size());
         const auto order = get_permutation(prefill_order, rows, "Qwen2 CUDA prefill order");
@@ -482,6 +500,9 @@ public:
             w.upload_order(order, stream);
             if (!vocabulary_.empty()) w.logical_token.allocate(sizeof(std::int64_t), "allocate Qwen2 selected logical ID");
             const auto* host_input = mapped.empty() ? ids.data() : mapped.data();
+            if constexpr (Profile) timing->prefill_start = GenerationTiming::Clock::now();
+            // Prompt upload is part of the observed prefill on CUDA. Token
+            // boundaries below use the existing waits, never an added fence.
             check_cuda(cudaMemcpyAsync(w.ids, host_input, static_cast<std::size_t>(rows) * sizeof(std::int64_t),
                                        cudaMemcpyHostToDevice, stream), "upload Qwen2 prompt IDs");
 
@@ -510,17 +531,25 @@ public:
                     throw std::invalid_argument("Qwen2 generation produced non-finite logits");
                 }
                 ++used;
-                if (std::binary_search(eos.begin(), eos.end(), *chosen)) break;
+                const bool ended = std::binary_search(eos.begin(), eos.end(), *chosen);
+                if constexpr (Profile) {
+                    if (i == 0 || ended || i + 1 == budget) {
+                        const auto selected = GenerationTiming::Clock::now();
+                        if (i == 0) timing->first_token = selected;
+                        if (ended || i + 1 == budget) timing->last_token = selected;
+                    }
+                }
+                if (ended) break;
             }
             ids.resize(static_cast<std::size_t>(used));
         }
 
         py::array_t<std::int64_t> output({py::ssize_t{1}, static_cast<py::ssize_t>(ids.size())});
         std::memcpy(output.mutable_data(), ids.data(), ids.size() * sizeof(std::int64_t));
+        if constexpr (Profile) timing->end = GenerationTiming::Clock::now();
         return output;
     }
 
-private:
     std::vector<std::int64_t> physical_prompt(const std::vector<std::int64_t>& input,
                                                const Permutation& order) const {
         if (order.empty() && vocabulary_.empty()) return {};
@@ -737,6 +766,17 @@ private:
 } // namespace
 
 void bind_cuda_qwen2(py::module_& module) {
+    module.def("cuda_memory_info", [](py::handle index) {
+        const auto device = static_cast<int>(integer(
+            index, "CUDA device index", 0, std::numeric_limits<int>::max()));
+        std::size_t free = 0, total = 0;
+        {
+            py::gil_scoped_release release;
+            const DeviceScope select(device);
+            check_cuda(cudaMemGetInfo(&free, &total), "sample CUDA device memory");
+        }
+        return py::make_tuple(free, total);
+    }, py::arg("device_index"), "Return the CUDA-visible device's free and total bytes, not process usage.");
     py::class_<CudaQwen2>(module, "CudaQwen2",
                          "Device-resident Qwen2 inference with FP16/FP32 weights and FP32 KV caches.")
         .def(py::init<const py::dict&, const py::dict&, int, const py::dict&, py::handle>(),
@@ -744,7 +784,10 @@ void bind_cuda_qwen2(py::module_& module) {
              py::arg("bases").noconvert() = py::dict(), py::arg("vocab_map") = py::none())
         .def("forward", &CudaQwen2::forward, py::arg("input_ids").noconvert(), py::arg("prefill_order") = py::none())
         .def("generate", &CudaQwen2::generate, py::arg("input_ids").noconvert(),
-             py::arg("max_new_tokens"), py::arg("eos_token_ids").noconvert(), py::arg("prefill_order") = py::none());
+             py::arg("max_new_tokens"), py::arg("eos_token_ids").noconvert(), py::arg("prefill_order") = py::none())
+        .def("generate_profiled", &CudaQwen2::generate_profiled, py::arg("input_ids").noconvert(),
+             py::arg("max_new_tokens"), py::arg("eos_token_ids").noconvert(), py::arg("prefill_order") = py::none(),
+             "Return IDs and host-observed first and last token selection timings.");
 }
 
 } // namespace shieldtorch
